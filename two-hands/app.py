@@ -51,15 +51,16 @@ class TwoHandMouse:
         self.screen_ratio = self.screen_w / self.screen_h
 
         self.prev_x, self.prev_y = 0.0, 0.0
-        self.history_x = deque(maxlen=3)
-        self.history_y = deque(maxlen=3)
+        self.history_x = deque(maxlen=2)
+        self.history_y = deque(maxlen=2)
         self.cursor_initialized = False
         self.move_deadzone = 0.8
         self.edge_pad = 3
-        self.max_step = 70.0
+        self.max_step = 120.0
         self.fist_hold_frames = 0
         self.open_hold_frames = 0
         self.drag_start_grace = 0
+        self.frame_margin = 0.08  # حاشیه نرم برای رسیدن به گوشه صفحه
 
         self.last_action_time = 0
         self.last_left_action_time = 0
@@ -111,9 +112,7 @@ class TwoHandMouse:
         dx = target_x - self.prev_x
         dy = target_y - self.prev_y
         dist = math.hypot(dx, dy)
-        limit = self.max_step
-        if self.dragging or self.drag_start_grace > 0:
-            limit = 45.0
+        limit = 55.0 if (self.dragging or self.drag_start_grace > 0) else self.max_step
         if dist > limit and dist > 0:
             scale = limit / dist
             target_x = self.prev_x + dx * scale
@@ -123,9 +122,10 @@ class TwoHandMouse:
     def safe_move_to(self, x, y):
         pyautogui.FAILSAFE = False
         x, y = self.clamp_screen(x, y)
+        ix, iy = int(round(x)), int(round(y))
         try:
-            pyautogui.moveTo(x, y)
-            return x, y
+            pyautogui.moveTo(ix, iy)
+            return float(ix), float(iy)
         except Exception:
             return self.prev_x, self.prev_y
 
@@ -214,9 +214,18 @@ class TwoHandMouse:
         return tip.x * self.cam_w, tip.y * self.cam_h
 
     def map_to_screen(self, cam_x, cam_y):
-        # کل فریم دوربین = کل صفحه (بدون کادر تنگ که کرسر را جابه‌جا می‌کرد)
-        nx = cam_x / max(1.0, float(self.cam_w - 1))
-        ny = cam_y / max(1.0, float(self.cam_h - 1))
+        """نوک سبابه در فریم → مختصات دسکتاپ (موس آزاد می‌ماند، به پنجره قفل نیست)."""
+        margin_x = self.cam_w * self.frame_margin
+        margin_y = self.cam_h * self.frame_margin
+        x1, x2 = margin_x, self.cam_w - margin_x
+        y1, y2 = margin_y, self.cam_h - margin_y
+        if x2 <= x1:
+            x1, x2 = 0.0, float(max(1, self.cam_w - 1))
+        if y2 <= y1:
+            y1, y2 = 0.0, float(max(1, self.cam_h - 1))
+
+        nx = (cam_x - x1) / (x2 - x1)
+        ny = (cam_y - y1) / (y2 - y1)
         nx = 0.0 if nx < 0.0 else 1.0 if nx > 1.0 else nx
         ny = 0.0 if ny < 0.0 else 1.0 if ny > 1.0 else ny
         screen_x = self.screen_x + nx * (self.screen_w - 1)
@@ -226,11 +235,8 @@ class TwoHandMouse:
     def smooth_cursor(self, mapped_x, mapped_y):
         self.history_x.append(mapped_x)
         self.history_y.append(mapped_y)
-
-        weights = list(range(1, len(self.history_x) + 1))
-        wsum = float(sum(weights))
-        avg_x = sum(v * w for v, w in zip(self.history_x, weights)) / wsum
-        avg_y = sum(v * w for v, w in zip(self.history_y, weights)) / wsum
+        avg_x = sum(self.history_x) / len(self.history_x)
+        avg_y = sum(self.history_y) / len(self.history_y)
 
         if not self.cursor_initialized:
             self.prev_x, self.prev_y = avg_x, avg_y
@@ -238,14 +244,12 @@ class TwoHandMouse:
             return avg_x, avg_y, 0.0
 
         raw_dist = math.hypot(avg_x - self.prev_x, avg_y - self.prev_y)
-        if raw_dist < 2.5:
-            alpha = 0.35
-        elif raw_dist < 10:
-            alpha = 0.55
-        elif raw_dist < 35:
-            alpha = 0.75
+        if raw_dist < 3:
+            alpha = 0.40
+        elif raw_dist < 15:
+            alpha = 0.60
         else:
-            alpha = 0.92
+            alpha = 0.82
 
         target_x = self.prev_x + (avg_x - self.prev_x) * alpha
         target_y = self.prev_y + (avg_y - self.prev_y) * alpha
@@ -253,43 +257,30 @@ class TwoHandMouse:
         return target_x, target_y, move_distance
 
     def setup_window(self, content_w, content_h):
+        # WINDOW_NORMAL تا Maximize/Resize توسط خود OpenCV پایدار بماند
         cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
-        target_w = int(min(self.screen_w * 0.72, max(content_w, 960)))
-        scale = target_w / content_w
-        target_h = int(content_h * scale)
-        max_h = int(self.screen_h * 0.82)
-        if target_h > max_h:
-            scale = max_h / content_h
-            target_w = int(content_w * scale)
-            target_h = max_h
-        cv2.resizeWindow(self.window_name, max(700, target_w), max(420, target_h))
+        target_w = int(min(max(content_w, 900), self.screen_w * 0.75))
+        target_h = int(content_h * (target_w / float(content_w)))
+        target_h = int(min(target_h, self.screen_h * 0.80))
+        cv2.resizeWindow(self.window_name, max(640, target_w), max(400, target_h))
         self._window_ready = True
-
-    def fit_to_window(self, frame):
-        fh, fw = frame.shape[:2]
-        win_w, win_h = fw, fh
-        try:
-            _, _, rw, rh = cv2.getWindowImageRect(self.window_name)
-            if rw > 1 and rh > 1:
-                win_w, win_h = rw, rh
-        except Exception:
-            pass
-
-        scale = min(win_w / fw, win_h / fh)
-        new_w = max(1, int(fw * scale))
-        new_h = max(1, int(fh * scale))
-        resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
-        canvas = np.zeros((win_h, win_w, 3), dtype=np.uint8)
-        canvas[:] = (18, 20, 24)
-        x0 = (win_w - new_w) // 2
-        y0 = (win_h - new_h) // 2
-        canvas[y0 : y0 + new_h, x0 : x0 + new_w] = resized
-        return canvas
 
     def show_frame(self, display):
         if not self._window_ready:
             self.setup_window(display.shape[1], display.shape[0])
-        cv2.imshow(self.window_name, self.fit_to_window(display))
+        # بدون letterbox دستی؛ تمام‌صفحه/ریسایز را OpenCV مدیریت می‌کند
+        try:
+            cv2.imshow(self.window_name, display)
+        except Exception:
+            return
+        # اگر کاربر پنجره را بست، حلقه اصلی باید خارج شود
+        try:
+            if cv2.getWindowProperty(self.window_name, cv2.WND_PROP_VISIBLE) < 1:
+                raise SystemExit
+        except SystemExit:
+            raise
+        except Exception:
+            pass
 
     def _detect_screen(self):
         if platform.system() == "Windows":
