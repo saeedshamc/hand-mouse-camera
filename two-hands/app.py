@@ -55,7 +55,6 @@ class TwoHandMouse:
         self.history_y = deque(maxlen=3)
         self.cursor_initialized = False
         self.move_deadzone = 0.8
-        self.last_anchor_px = None
         self.edge_pad = 3
         self.max_step = 70.0
         self.fist_hold_frames = 0
@@ -199,7 +198,6 @@ class TwoHandMouse:
         self.history_x.clear()
         self.history_y.clear()
         self.cursor_initialized = False
-        self.last_anchor_px = None
 
     def stable_palm_point(self, hand_landmarks):
         ids = (0, 5, 9, 13, 17)
@@ -208,20 +206,17 @@ class TwoHandMouse:
         return (sum(xs) / len(xs)) * self.cam_w, (sum(ys) / len(ys)) * self.cam_h
 
     def cursor_anchor_point(self, hand_landmarks, prefer_palm=False):
-        """کرسر دقیقاً نزدیک نوک سبابه؛ کمی بین سبابه و شست (ناحیه کلیک)."""
+        """کرسر دقیقاً روی نوک انگشت سبابه."""
         if prefer_palm:
             return self.stable_palm_point(hand_landmarks)
 
         tip = hand_landmarks.landmark[8]
-        thumb = hand_landmarks.landmark[4]
-
-        x = tip.x * 0.92 + thumb.x * 0.08
-        y = tip.y * 0.92 + thumb.y * 0.08
-        return x * self.cam_w, y * self.cam_h
+        return tip.x * self.cam_w, tip.y * self.cam_h
 
     def map_to_screen(self, cam_x, cam_y):
-        nx = (cam_x - self.margin_x) / max(1.0, float(self.box_w))
-        ny = (cam_y - self.margin_y) / max(1.0, float(self.box_h))
+        # کل فریم دوربین = کل صفحه (بدون کادر تنگ که کرسر را جابه‌جا می‌کرد)
+        nx = cam_x / max(1.0, float(self.cam_w - 1))
+        ny = cam_y / max(1.0, float(self.cam_h - 1))
         nx = 0.0 if nx < 0.0 else 1.0 if nx > 1.0 else nx
         ny = 0.0 if ny < 0.0 else 1.0 if ny > 1.0 else ny
         screen_x = self.screen_x + nx * (self.screen_w - 1)
@@ -299,6 +294,10 @@ class TwoHandMouse:
     def _detect_screen(self):
         if platform.system() == "Windows":
             try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+            try:
                 user32 = ctypes.windll.user32
                 sx = user32.GetSystemMetrics(76)
                 sy = user32.GetSystemMetrics(77)
@@ -368,7 +367,6 @@ class TwoHandMouse:
 
         prefer_palm = self.dragging
         anchor_x, anchor_y = self.cursor_anchor_point(hand_landmarks, prefer_palm=prefer_palm)
-        self.last_anchor_px = (int(anchor_x), int(anchor_y))
         mapped_x, mapped_y = self.map_to_screen(anchor_x, anchor_y)
         target_x, target_y, move_distance = self.smooth_cursor(mapped_x, mapped_y)
 
@@ -750,17 +748,6 @@ class TwoHandMouse:
                             self.end_drag()
                         self.reset_cursor_tracking()
 
-                    cv2.rectangle(
-                        img,
-                        (self.margin_x, self.margin_y),
-                        (self.margin_x + self.box_w, self.margin_y + self.box_h),
-                        (70, 70, 70),
-                        1,
-                    )
-                    if self.last_anchor_px is not None and saw_right:
-                        ax, ay = self.last_anchor_px
-                        cv2.circle(img, (ax, ay), 8, (0, 255, 120), 2)
-                        cv2.circle(img, (ax, ay), 3, (0, 255, 120), -1)
                     img = self.draw_feedback(img)
                     panel = self.draw_panel(right_status, left_status, hands_count)
                     display = cv2.hconcat([img, panel])
