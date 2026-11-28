@@ -47,6 +47,14 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\.venv\Scripts\Activate.ps1
 ```
 
+To deactivate the virtual environment when finished:
+
+```powershell
+deactivate
+```
+
+The `.venv` directory is local only and is excluded from Git by `.gitignore`.
+
 ### Usage
 
 ```powershell
@@ -79,6 +87,7 @@ Press `Ctrl+C` in the terminal to stop the application.
 ```text
 app.py           # Main application
 requirements.txt # Python dependencies
+.gitignore       # Local and generated files excluded from Git
 LICENSE          # MIT License
 README.md        # English and Persian documentation
 ```
@@ -126,6 +135,14 @@ pip install -r requirements.txt
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\.venv\Scripts\Activate.ps1
 ```
+
+پس از پایان کار، محیط مجازی را این‌گونه غیرفعال کنید:
+
+```powershell
+deactivate
+```
+
+پوشهٔ `.venv` محیطی محلی است و توسط `.gitignore` از Git کنار گذاشته می‌شود.
 
 ### اجرا
 
