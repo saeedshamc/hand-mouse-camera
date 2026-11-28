@@ -18,6 +18,9 @@
 - Drag-and-drop support
 - Vertical scrolling
 - Multi-monitor and virtual-desktop coordinate support
+- Live mirrored camera preview
+- Side panel with English and Persian gesture instructions
+- Real-time status for scrolling, dragging, and clicking
 
 ### Requirements
 
