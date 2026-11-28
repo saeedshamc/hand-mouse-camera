@@ -40,11 +40,12 @@ LEFT_TESTS = [
 class TwoHandMouse:
     def __init__(self):
         self.mp_hands = mp.solutions.hands
+        # model_complexity=0 برای دو دست خیلی سبک‌تر است و از هنگ جلوگیری می‌کند
         self.hands = self.mp_hands.Hands(
             max_num_hands=2,
-            model_complexity=1,
-            min_detection_confidence=0.75,
-            min_tracking_confidence=0.75,
+            model_complexity=0,
+            min_detection_confidence=0.65,
+            min_tracking_confidence=0.5,
         )
 
         self.screen_x, self.screen_y, self.screen_w, self.screen_h = self._detect_screen()
@@ -60,8 +61,6 @@ class TwoHandMouse:
         self.fist_hold_frames = 0
         self.open_hold_frames = 0
         self.drag_start_grace = 0
-        self.frame_margin = 0.08  # حاشیه نرم برای رسیدن به گوشه صفحه
-
         self.last_action_time = 0
         self.last_left_action_time = 0
         self.dragging = False
@@ -72,7 +71,14 @@ class TwoHandMouse:
         self.test_passed = {k: False for k, _, _ in RIGHT_TESTS + LEFT_TESTS}
         self.feedback_text = ""
         self.feedback_until = 0
-        self.panel_page = 0  # 0=guide, 1=right tests, 2=left tests
+        self.panel_page = 0
+        self._pinch_index = False
+        self._pinch_middle = False
+        self._pinch_ring = False
+        self._left_pinch_index = False
+        self._left_pinch_middle = False
+        self._left_pinch_ring = False
+        self._left_pinch_pinky = False
 
         self.window_name = "Two Hand Mouse Camera"
         self.panel_ratio = 0.40
@@ -81,12 +87,27 @@ class TwoHandMouse:
         self.panel_width = 400
         self.cam_w, self.cam_h = 640, 480
         self.ref_cam_w = 640
+        self.process_scale = 0.7
 
-        self.cap = cv2.VideoCapture(0)
+        self._font_cache = {}
+        self._persian_cache = {}
+        self._panel_cache = None
+        self._panel_cache_key = None
+        self._frame_i = 0
+
+        if platform.system() == "Windows":
+            self.cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+            if not self.cap.isOpened():
+                self.cap = cv2.VideoCapture(0)
+        else:
+            self.cap = cv2.VideoCapture(0)
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.cam_w)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.cam_h)
-        self.cap.set(cv2.CAP_PROP_FPS, 60)
-        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        self.cap.set(cv2.CAP_PROP_FPS, 30)
+        try:
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception:
+            pass
 
         self._window_ready = False
         self._apply_control_box()
@@ -172,11 +193,12 @@ class TwoHandMouse:
         return was_dragging
 
     def _apply_control_box(self):
-        self.margin_x = max(36, int(self.cam_w * 0.14))
+        # حاشیه کم‌تر = نگاشت نزدیک‌تر به حرکت واقعی دست
+        self.margin_x = max(24, int(self.cam_w * 0.10))
         self.box_w = max(1, self.cam_w - (2 * self.margin_x))
         self.box_h = max(1, int(self.box_w / self.screen_ratio))
-        if self.box_h > self.cam_h - 20:
-            self.box_h = self.cam_h - 20
+        if self.box_h > self.cam_h - 16:
+            self.box_h = self.cam_h - 16
             self.box_w = max(1, int(self.box_h * self.screen_ratio))
             self.margin_x = max(0, (self.cam_w - self.box_w) // 2)
         self.margin_y = max(0, (self.cam_h - self.box_h) // 2)
@@ -206,31 +228,63 @@ class TwoHandMouse:
         return (sum(xs) / len(xs)) * self.cam_w, (sum(ys) / len(ys)) * self.cam_h
 
     def cursor_anchor_point(self, hand_landmarks, prefer_palm=False):
-        """کرسر دقیقاً روی نوک انگشت سبابه."""
+        """نقطه کنترل نزدیک نوک سبابه (کمی پایدارتر از tip خام)."""
         if prefer_palm:
             return self.stable_palm_point(hand_landmarks)
 
         tip = hand_landmarks.landmark[8]
-        return tip.x * self.cam_w, tip.y * self.cam_h
+        dip = hand_landmarks.landmark[7]
+        x = tip.x * 0.88 + dip.x * 0.12
+        y = tip.y * 0.88 + dip.y * 0.12
+        return x * self.cam_w, y * self.cam_h
 
     def map_to_screen(self, cam_x, cam_y):
-        """نوک سبابه در فریم → مختصات دسکتاپ (موس آزاد می‌ماند، به پنجره قفل نیست)."""
-        margin_x = self.cam_w * self.frame_margin
-        margin_y = self.cam_h * self.frame_margin
-        x1, x2 = margin_x, self.cam_w - margin_x
-        y1, y2 = margin_y, self.cam_h - margin_y
-        if x2 <= x1:
-            x1, x2 = 0.0, float(max(1, self.cam_w - 1))
-        if y2 <= y1:
-            y1, y2 = 0.0, float(max(1, self.cam_h - 1))
-
-        nx = (cam_x - x1) / (x2 - x1)
-        ny = (cam_y - y1) / (y2 - y1)
+        """نگاشت داخل کادر کنترل → مانیتور اصلی (دقیق‌تر و نزدیک‌تر به حرکت دست)."""
+        nx = (cam_x - self.margin_x) / max(1.0, float(self.box_w))
+        ny = (cam_y - self.margin_y) / max(1.0, float(self.box_h))
         nx = 0.0 if nx < 0.0 else 1.0 if nx > 1.0 else nx
         ny = 0.0 if ny < 0.0 else 1.0 if ny > 1.0 else ny
         screen_x = self.screen_x + nx * (self.screen_w - 1)
         screen_y = self.screen_y + ny * (self.screen_h - 1)
         return screen_x, screen_y
+
+    def hand_scale(self, hand_landmarks):
+        w = hand_landmarks.landmark[0]
+        m = hand_landmarks.landmark[9]
+        return max(0.04, math.hypot(w.x - m.x, w.y - m.y))
+
+    def pinch_ratio(self, hand_landmarks, tip_id):
+        thumb = hand_landmarks.landmark[4]
+        tip = hand_landmarks.landmark[tip_id]
+        return math.hypot(thumb.x - tip.x, thumb.y - tip.y) / self.hand_scale(hand_landmarks)
+
+    def is_open_palm(self, hand_landmarks, folded):
+        """کف دست باز: هیچ کلیک/میانبری نباید شلیک شود."""
+        if sum(folded) != 0:
+            return False
+        return (
+            self.pinch_ratio(hand_landmarks, 8) > 0.55
+            and self.pinch_ratio(hand_landmarks, 12) > 0.55
+            and self.pinch_ratio(hand_landmarks, 16) > 0.55
+            and self.pinch_ratio(hand_landmarks, 20) > 0.55
+        )
+
+    def update_pinch_edge(self, attr, ratio, on_thr=0.30, off_thr=0.45):
+        """هیسترزیس + لبهٔ پایین‌رونده → یک‌بار شلیک در هر پینچ."""
+        latched = getattr(self, attr)
+        if latched:
+            if ratio > off_thr:
+                setattr(self, attr, False)
+            return False
+        if ratio < on_thr:
+            setattr(self, attr, True)
+            return True
+        return False
+
+    def reset_pinch_latches(self):
+        self._pinch_index = False
+        self._pinch_middle = False
+        self._pinch_ring = False
 
     def smooth_cursor(self, mapped_x, mapped_y):
         self.history_x.append(mapped_x)
@@ -244,12 +298,12 @@ class TwoHandMouse:
             return avg_x, avg_y, 0.0
 
         raw_dist = math.hypot(avg_x - self.prev_x, avg_y - self.prev_y)
-        if raw_dist < 3:
-            alpha = 0.40
-        elif raw_dist < 15:
-            alpha = 0.60
+        if raw_dist < 2:
+            alpha = 0.55
+        elif raw_dist < 12:
+            alpha = 0.78
         else:
-            alpha = 0.82
+            alpha = 0.92
 
         target_x = self.prev_x + (avg_x - self.prev_x) * alpha
         target_y = self.prev_y + (avg_y - self.prev_y) * alpha
@@ -283,38 +337,46 @@ class TwoHandMouse:
             pass
 
     def _detect_screen(self):
+        # مانیتور اصلی (نه دسکتاپ مجازی) تا کرسر از دست دور نیفتد
         if platform.system() == "Windows":
             try:
                 ctypes.windll.user32.SetProcessDPIAware()
             except Exception:
                 pass
-            try:
-                user32 = ctypes.windll.user32
-                sx = user32.GetSystemMetrics(76)
-                sy = user32.GetSystemMetrics(77)
-                sw = user32.GetSystemMetrics(78)
-                sh = user32.GetSystemMetrics(79)
-                if sw > 0 and sh > 0:
-                    return sx, sy, sw, sh
-            except Exception:
-                pass
         w, h = pyautogui.size()
-        return 0, 0, w, h
+        return 0, 0, int(w), int(h)
 
     def get_font(self, size):
+        cached = self._font_cache.get(size)
+        if cached is not None:
+            return cached
         paths = [
             r"C:\Windows\Fonts\tahoma.ttf",
             r"C:\Windows\Fonts\segoeui.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         ]
+        font = ImageFont.load_default()
         for path in paths:
             if os.path.exists(path):
-                return ImageFont.truetype(path, size)
-        return ImageFont.load_default()
+                try:
+                    font = ImageFont.truetype(path, size)
+                    break
+                except Exception:
+                    continue
+        self._font_cache[size] = font
+        return font
 
     def persian_text(self, text):
-        return get_display(arabic_reshaper.reshape(text))
+        cached = self._persian_cache.get(text)
+        if cached is not None:
+            return cached
+        try:
+            value = get_display(arabic_reshaper.reshape(text))
+        except Exception:
+            value = text
+        self._persian_cache[text] = value
+        return value
 
     def mark_test(self, key, label):
         self.feedback_text = label
@@ -345,29 +407,25 @@ class TwoHandMouse:
     def handle_right_hand(self, hand_landmarks):
         status = "Right: tracking"
 
-        ix, iy = self.get_coords(hand_landmarks, 8)
-        mx, my = self.get_coords(hand_landmarks, 12)
-        rx, ry = self.get_coords(hand_landmarks, 16)
-        tx, ty = self.get_coords(hand_landmarks, 4)
-
         index_f, middle_f, ring_f, pinky_f = self.finger_states(hand_landmarks)
-        folded_count = sum([index_f, middle_f, ring_f, pinky_f])
+        folded = [index_f, middle_f, ring_f, pinky_f]
+        folded_count = sum(folded)
         is_scroll = (not index_f) and middle_f and ring_f and (not pinky_f)
         is_fist = folded_count >= 3
         is_closing = (0 < folded_count < 3) and not is_scroll
+        open_palm = self.is_open_palm(hand_landmarks, folded)
 
         prefer_palm = self.dragging
         anchor_x, anchor_y = self.cursor_anchor_point(hand_landmarks, prefer_palm=prefer_palm)
         mapped_x, mapped_y = self.map_to_screen(anchor_x, anchor_y)
         target_x, target_y, move_distance = self.smooth_cursor(mapped_x, mapped_y)
-
-        dist_single = math.hypot(tx - ix, ty - iy)
-        dist_double = math.hypot(tx - mx, ty - my)
-        dist_right = math.hypot(tx - rx, ty - ry)
         freeze_movement = False
 
         if not self.mouse_enabled and not self.test_mode:
             return "Mouse locked"
+
+        if open_palm:
+            self.reset_pinch_latches()
 
         if is_scroll:
             freeze_movement = True
@@ -387,6 +445,7 @@ class TwoHandMouse:
 
         if is_fist:
             self.open_hold_frames = 0
+            self.reset_pinch_latches()
             if not self.dragging:
                 self.fist_hold_frames += 1
                 if self.fist_hold_frames >= 3:
@@ -430,28 +489,46 @@ class TwoHandMouse:
             self.prev_x, self.prev_y = final_x, final_y
             status = "Dragging" if self.dragging else "Moving"
         elif not freeze_movement:
-            self.prev_x = self.prev_x + (target_x - self.prev_x) * 0.08
-            self.prev_y = self.prev_y + (target_y - self.prev_y) * 0.08
+            self.prev_x = self.prev_x + (target_x - self.prev_x) * 0.12
+            self.prev_y = self.prev_y + (target_y - self.prev_y) * 0.12
             status = "Dragging" if self.dragging else "Right: tracking"
 
-        if not self.dragging and not is_fist and not is_scroll:
+        # پینچ نرمال‌شده: شست+سبابه=کلیک چپ، شست+میانی=دوبل، شست+حلقه=کلیک راست
+        if not self.dragging and not is_fist and not is_scroll and not open_palm:
+            r_idx = self.pinch_ratio(hand_landmarks, 8)
+            r_mid = self.pinch_ratio(hand_landmarks, 12)
+            r_ring = self.pinch_ratio(hand_landmarks, 16)
+            best_name, _ = min(
+                (("index", r_idx), ("middle", r_mid), ("ring", r_ring)),
+                key=lambda item: item[1],
+            )
+            # فقط نزدیک‌ترین انگشت اجازهٔ لبهٔ پینچ دارد؛ بقیه آزاد می‌شوند
+            edge_index = self.update_pinch_edge(
+                "_pinch_index", r_idx if best_name == "index" else 1.0
+            )
+            edge_middle = self.update_pinch_edge(
+                "_pinch_middle", r_mid if best_name == "middle" else 1.0
+            )
+            edge_ring = self.update_pinch_edge(
+                "_pinch_ring", r_ring if best_name == "ring" else 1.0
+            )
             curr_time = time.time()
-            if curr_time - self.last_action_time > 0.4:
+            if curr_time - self.last_action_time > 0.35:
                 try:
                     pyautogui.FAILSAFE = False
-                    if dist_single < self.px(30):
+                    if edge_index:
                         status = "Left click"
                         self.mark_test("r_click", "Left click")
                         self.last_action_time = curr_time
                         if not self.test_mode:
                             pyautogui.click()
-                    elif dist_double < self.px(30):
+                    elif edge_middle:
                         status = "Double click"
                         self.mark_test("r_double", "Double click")
                         self.last_action_time = curr_time
                         if not self.test_mode:
                             pyautogui.doubleClick()
-                    elif dist_right < self.px(45):
+                    elif edge_ring:
                         status = "Right click"
                         self.mark_test("r_right", "Right click")
                         self.last_action_time = curr_time
@@ -459,6 +536,8 @@ class TwoHandMouse:
                             pyautogui.rightClick()
                 except Exception:
                     pass
+        elif open_palm or is_fist or is_scroll:
+            self.reset_pinch_latches()
 
         if self.dragging:
             status = "Dragging"
@@ -467,20 +546,24 @@ class TwoHandMouse:
     def handle_left_hand(self, hand_landmarks):
         status = "Left: ready"
 
-        ix, iy = self.get_coords(hand_landmarks, 8)
-        mx, my = self.get_coords(hand_landmarks, 12)
-        rx, ry = self.get_coords(hand_landmarks, 16)
-        tx, ty = self.get_coords(hand_landmarks, 4)
-        px, py = self.get_coords(hand_landmarks, 20)
         palm_cy = self.get_coords(hand_landmarks, 9)[1]
 
         index_f, middle_f, ring_f, pinky_f = self.finger_states(hand_landmarks)
-        folded_count = sum([index_f, middle_f, ring_f, pinky_f])
+        folded = [index_f, middle_f, ring_f, pinky_f]
+        folded_count = sum(folded)
 
-        dist_paste = math.hypot(tx - ix, ty - iy)
-        dist_cut = math.hypot(tx - mx, ty - my)
-        dist_lock = math.hypot(tx - rx, ty - ry)
-        dist_shot = math.hypot(tx - px, ty - py)
+        # دست کاملاً باز → هیچ شورتکاتی نزن
+        if self.is_open_palm(hand_landmarks, folded):
+            self._left_pinch_index = False
+            self._left_pinch_middle = False
+            self._left_pinch_ring = False
+            self._left_pinch_pinky = False
+            return "Left: idle (open)"
+
+        r_idx = self.pinch_ratio(hand_landmarks, 8)
+        r_mid = self.pinch_ratio(hand_landmarks, 12)
+        r_ring = self.pinch_ratio(hand_landmarks, 16)
+        r_pinky = self.pinch_ratio(hand_landmarks, 20)
 
         is_zoom = (not index_f) and (not middle_f) and (not ring_f) and pinky_f
         is_vol_up = (not index_f) and middle_f and ring_f and pinky_f
@@ -488,10 +571,45 @@ class TwoHandMouse:
         is_victory = (not index_f) and (not middle_f) and ring_f and pinky_f
         is_alt_tab = (not index_f) and middle_f and ring_f and (not pinky_f)
         is_fist = folded_count >= 4
-        is_shot = dist_shot < self.px(40)
-        is_paste = dist_paste < self.px(35) and not is_fist and not is_shot
-        is_cut = dist_cut < self.px(35) and not is_fist and not is_paste and not is_shot
-        is_lock = dist_lock < self.px(40) and not is_paste and not is_cut and not is_shot
+
+        best_left, _ = min(
+            (("index", r_idx), ("middle", r_mid), ("ring", r_ring), ("pinky", r_pinky)),
+            key=lambda item: item[1],
+        )
+        is_shot = (
+            not is_fist
+            and best_left == "pinky"
+            and self.update_pinch_edge("_left_pinch_pinky", r_pinky)
+        )
+        is_paste = (
+            not is_fist
+            and not is_shot
+            and best_left == "index"
+            and self.update_pinch_edge("_left_pinch_index", r_idx)
+        )
+        is_cut = (
+            not is_fist
+            and not is_paste
+            and not is_shot
+            and best_left == "middle"
+            and self.update_pinch_edge("_left_pinch_middle", r_mid)
+        )
+        is_lock = (
+            not is_paste
+            and not is_cut
+            and not is_shot
+            and best_left == "ring"
+            and self.update_pinch_edge("_left_pinch_ring", r_ring)
+        )
+        # آزادسازی پینچ‌های غیرفعال
+        if best_left != "index":
+            self.update_pinch_edge("_left_pinch_index", 1.0)
+        if best_left != "middle":
+            self.update_pinch_edge("_left_pinch_middle", 1.0)
+        if best_left != "ring":
+            self.update_pinch_edge("_left_pinch_ring", 1.0)
+        if best_left != "pinky":
+            self.update_pinch_edge("_left_pinch_pinky", 1.0)
 
         if is_zoom:
             status = "Zoom mode"
@@ -507,7 +625,8 @@ class TwoHandMouse:
             return status
         self.last_zoom_y = 0
 
-        if time.time() - self.last_left_action_time < 0.7:
+        # کول‌داون بلندتر تا ژست‌های چپ پشت‌سرهم سیستم را قفل/هنگ نکنند
+        if time.time() - self.last_left_action_time < 1.0:
             return status
 
         def fire(key, label, action=None):
@@ -516,7 +635,10 @@ class TwoHandMouse:
             self.mark_test(key, label)
             self.last_left_action_time = time.time()
             if not self.test_mode and action:
-                action()
+                try:
+                    action()
+                except Exception:
+                    pass
 
         if is_lock:
             if self.test_mode:
@@ -545,18 +667,16 @@ class TwoHandMouse:
             fire("l_vol_down", "Volume down", lambda: pyautogui.press("volumedown"))
             return status
         if is_alt_tab:
+            # Alt+Tab گاهی UI ویندوز را سنگین می‌کند؛ فقط با فاصله اجرا شود
             fire("l_alt_tab", "Alt+Tab", lambda: pyautogui.hotkey("alt", "tab"))
             return status
         if is_shot:
             def shot():
+                # screenshot کامل می‌تواند هنگ ایجاد کند؛ فقط شورتکات ویندوز
                 if platform.system() == "Windows":
                     pyautogui.hotkey("win", "printscreen")
                 else:
-                    path = os.path.join(
-                        os.path.expanduser("~"),
-                        f"hand_mouse_shot_{int(time.time())}.png",
-                    )
-                    pyautogui.screenshot(path)
+                    pyautogui.press("printscreen")
 
             fire("l_shot", "Screenshot", shot)
             return status
@@ -574,6 +694,22 @@ class TwoHandMouse:
         return y
 
     def draw_panel(self, right_status, left_status, hands_count):
+        # کش پنل تا هر فریم PIL/reshape تکرار نشود (علت اصلی افت فریم/هنگ)
+        passed_key = tuple(sorted((k, v) for k, v in self.test_passed.items()))
+        cache_key = (
+            right_status,
+            left_status,
+            hands_count,
+            self.test_mode,
+            self.panel_page,
+            self.mouse_enabled,
+            self.cam_h,
+            self.panel_width,
+            passed_key if self.test_mode else None,
+        )
+        if cache_key == self._panel_cache_key and self._panel_cache is not None:
+            return self._panel_cache
+
         panel_h = max(self.cam_h, 420)
         panel = Image.new("RGB", (self.panel_width, panel_h), (22, 26, 32))
         draw = ImageDraw.Draw(panel)
@@ -659,6 +795,8 @@ class TwoHandMouse:
         panel_bgr = cv2.cvtColor(np.array(panel), cv2.COLOR_RGB2BGR)
         if panel_bgr.shape[0] != self.cam_h:
             panel_bgr = cv2.resize(panel_bgr, (self.panel_width, self.cam_h), interpolation=cv2.INTER_AREA)
+        self._panel_cache = panel_bgr
+        self._panel_cache_key = cache_key
         return panel_bgr
 
     def draw_feedback(self, img):
@@ -691,14 +829,27 @@ class TwoHandMouse:
         try:
             while self.cap.isOpened():
                 try:
-                    success, img = self.cap.read()
+                    # بافر قدیمی دوربین را دور بریز تا تأخیر انباشته نشود
+                    self.cap.grab()
+                    success, img = self.cap.retrieve()
                     if not success:
-                        continue
+                        success, img = self.cap.read()
+                        if not success:
+                            time.sleep(0.01)
+                            continue
 
                     img = cv2.flip(img, 1)
                     self.sync_frame_size(img)
-                    img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                    self._frame_i += 1
+
+                    # پردازش روی رزولوشن پایین‌تر = کمتر هنگ، landmarkها نرمال‌اند
+                    proc_w = max(160, int(self.cam_w * self.process_scale))
+                    proc_h = max(120, int(self.cam_h * self.process_scale))
+                    small = cv2.resize(img, (proc_w, proc_h), interpolation=cv2.INTER_LINEAR)
+                    img_rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+                    img_rgb.flags.writeable = False
                     results = self.hands.process(img_rgb)
+                    img_rgb.flags.writeable = True
 
                     right_status = "Waiting for right hand"
                     left_status = "Waiting for left hand"
@@ -710,21 +861,19 @@ class TwoHandMouse:
                         for hand_landmarks, handedness in zip(
                             results.multi_hand_landmarks, results.multi_handedness
                         ):
-                            # تصویر از قبل آینه شده؛ MediaPipe هم برای selfie/mirror طراحی شده.
-                            # پس برچسب را دوباره برعکس نکن (قبلاً باعث جابه‌جایی چپ/راست می‌شد).
-                            hand_side = handedness.classification[0].label  # "Left" | "Right"
+                            hand_side = handedness.classification[0].label
                             score = handedness.classification[0].score
-
-                            # اگر اطمینان کم بود، از موقعیت مچ در تصویر آینه‌ای کمک بگیر
-                            if score < 0.75:
+                            if score < 0.70:
                                 wrist_x = hand_landmarks.landmark[0].x
                                 hand_side = "Right" if wrist_x >= 0.5 else "Left"
 
-                            mp.solutions.drawing_utils.draw_landmarks(
-                                img,
-                                hand_landmarks,
-                                self.mp_hands.HAND_CONNECTIONS,
-                            )
+                            # رسم اسکلت یکی‌درمیان تا CPU کمتر درگیر شود
+                            if self._frame_i % 2 == 0:
+                                mp.solutions.drawing_utils.draw_landmarks(
+                                    img,
+                                    hand_landmarks,
+                                    self.mp_hands.HAND_CONNECTIONS,
+                                )
 
                             if hand_side == "Right":
                                 saw_right = True
@@ -749,19 +898,25 @@ class TwoHandMouse:
                         break
                     if key in (ord("t"), ord("T")):
                         self.test_mode = not self.test_mode
+                        self._panel_cache = None
                         if self.dragging:
                             self.end_drag()
                         self.feedback_text = "TEST MODE ON" if self.test_mode else "LIVE MODE ON"
                         self.feedback_until = time.time() + 1.2
                     if key in (ord("n"), ord("N")):
                         self.panel_page += 1
+                        self._panel_cache = None
                     if key in (ord("r"), ord("R")) and self.test_mode:
                         self.reset_tests()
+                        self._panel_cache = None
+                except SystemExit:
+                    break
                 except KeyboardInterrupt:
                     raise
                 except Exception:
                     if self.dragging:
                         self.end_drag()
+                    time.sleep(0.005)
                     continue
 
         except KeyboardInterrupt:
@@ -769,6 +924,10 @@ class TwoHandMouse:
         finally:
             if self.dragging:
                 self.end_drag()
+            try:
+                self.hands.close()
+            except Exception:
+                pass
             self.cap.release()
             cv2.destroyAllWindows()
             print("\n[-] Two-hand mode shutting down. Goodbye!")

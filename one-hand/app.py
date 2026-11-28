@@ -48,7 +48,9 @@ class InvisibleMouse:
         self.fist_hold_frames = 0
         self.open_hold_frames = 0
         self.drag_start_grace = 0
-        self.frame_margin = 0.08
+        self._pinch_index = False
+        self._pinch_middle = False
+        self._pinch_ring = False
 
         self.last_action_time = 0
         self.dragging = False
@@ -159,11 +161,12 @@ class InvisibleMouse:
         return was_dragging
 
     def _apply_control_box(self):
-        self.margin_x = max(36, int(self.cam_w * 0.14))
+        # حاشیه کم‌تر = نگاشت نزدیک‌تر به حرکت واقعی دست
+        self.margin_x = max(24, int(self.cam_w * 0.10))
         self.box_w = max(1, self.cam_w - (2 * self.margin_x))
         self.box_h = max(1, int(self.box_w / self.screen_ratio))
-        if self.box_h > self.cam_h - 20:
-            self.box_h = self.cam_h - 20
+        if self.box_h > self.cam_h - 16:
+            self.box_h = self.cam_h - 16
             self.box_w = max(1, int(self.box_h * self.screen_ratio))
             self.margin_x = max(0, (self.cam_w - self.box_w) // 2)
         self.margin_y = max(0, (self.cam_h - self.box_h) // 2)
@@ -194,31 +197,61 @@ class InvisibleMouse:
         return (sum(xs) / len(xs)) * self.cam_w, (sum(ys) / len(ys)) * self.cam_h
 
     def cursor_anchor_point(self, hand_landmarks, prefer_palm=False):
-        """کرسر دقیقاً روی نوک انگشت سبابه."""
+        """نقطه کنترل نزدیک نوک سبابه (کمی پایدارتر از tip خام)."""
         if prefer_palm:
             return self.stable_palm_point(hand_landmarks)
 
         tip = hand_landmarks.landmark[8]
-        return tip.x * self.cam_w, tip.y * self.cam_h
+        dip = hand_landmarks.landmark[7]
+        x = tip.x * 0.88 + dip.x * 0.12
+        y = tip.y * 0.88 + dip.y * 0.12
+        return x * self.cam_w, y * self.cam_h
 
     def map_to_screen(self, cam_x, cam_y):
-        """نوک سبابه در فریم → مختصات دسکتاپ (موس آزاد می‌ماند، به پنجره قفل نیست)."""
-        margin_x = self.cam_w * self.frame_margin
-        margin_y = self.cam_h * self.frame_margin
-        x1, x2 = margin_x, self.cam_w - margin_x
-        y1, y2 = margin_y, self.cam_h - margin_y
-        if x2 <= x1:
-            x1, x2 = 0.0, float(max(1, self.cam_w - 1))
-        if y2 <= y1:
-            y1, y2 = 0.0, float(max(1, self.cam_h - 1))
-
-        nx = (cam_x - x1) / (x2 - x1)
-        ny = (cam_y - y1) / (y2 - y1)
+        """نگاشت داخل کادر کنترل → مانیتور اصلی (دقیق‌تر و نزدیک‌تر به حرکت دست)."""
+        nx = (cam_x - self.margin_x) / max(1.0, float(self.box_w))
+        ny = (cam_y - self.margin_y) / max(1.0, float(self.box_h))
         nx = 0.0 if nx < 0.0 else 1.0 if nx > 1.0 else nx
         ny = 0.0 if ny < 0.0 else 1.0 if ny > 1.0 else ny
         screen_x = self.screen_x + nx * (self.screen_w - 1)
         screen_y = self.screen_y + ny * (self.screen_h - 1)
         return screen_x, screen_y
+
+    def hand_scale(self, hand_landmarks):
+        w = hand_landmarks.landmark[0]
+        m = hand_landmarks.landmark[9]
+        return max(0.04, math.hypot(w.x - m.x, w.y - m.y))
+
+    def pinch_ratio(self, hand_landmarks, tip_id):
+        thumb = hand_landmarks.landmark[4]
+        tip = hand_landmarks.landmark[tip_id]
+        return math.hypot(thumb.x - tip.x, thumb.y - tip.y) / self.hand_scale(hand_landmarks)
+
+    def is_open_palm(self, hand_landmarks, folded):
+        if sum(folded) != 0:
+            return False
+        return (
+            self.pinch_ratio(hand_landmarks, 8) > 0.55
+            and self.pinch_ratio(hand_landmarks, 12) > 0.55
+            and self.pinch_ratio(hand_landmarks, 16) > 0.55
+            and self.pinch_ratio(hand_landmarks, 20) > 0.55
+        )
+
+    def update_pinch_edge(self, attr, ratio, on_thr=0.30, off_thr=0.45):
+        latched = getattr(self, attr)
+        if latched:
+            if ratio > off_thr:
+                setattr(self, attr, False)
+            return False
+        if ratio < on_thr:
+            setattr(self, attr, True)
+            return True
+        return False
+
+    def reset_pinch_latches(self):
+        self._pinch_index = False
+        self._pinch_middle = False
+        self._pinch_ring = False
 
     def smooth_cursor(self, mapped_x, mapped_y):
         self.history_x.append(mapped_x)
@@ -232,12 +265,12 @@ class InvisibleMouse:
             return avg_x, avg_y, 0.0
 
         raw_dist = math.hypot(avg_x - self.prev_x, avg_y - self.prev_y)
-        if raw_dist < 3:
-            alpha = 0.40
-        elif raw_dist < 15:
-            alpha = 0.60
+        if raw_dist < 2:
+            alpha = 0.55
+        elif raw_dist < 12:
+            alpha = 0.78
         else:
-            alpha = 0.82
+            alpha = 0.92
 
         target_x = self.prev_x + (avg_x - self.prev_x) * alpha
         target_y = self.prev_y + (avg_y - self.prev_y) * alpha
@@ -268,23 +301,14 @@ class InvisibleMouse:
             pass
 
     def _detect_screen(self):
+        # مانیتور اصلی (نه دسکتاپ مجازی) تا کرسر از دست دور نیفتد
         if platform.system() == "Windows":
             try:
                 ctypes.windll.user32.SetProcessDPIAware()
             except Exception:
                 pass
-            try:
-                user32 = ctypes.windll.user32
-                sx = user32.GetSystemMetrics(76)
-                sy = user32.GetSystemMetrics(77)
-                sw = user32.GetSystemMetrics(78)
-                sh = user32.GetSystemMetrics(79)
-                if sw > 0 and sh > 0:
-                    return sx, sy, sw, sh
-            except Exception:
-                pass
         w, h = pyautogui.size()
-        return 0, 0, w, h
+        return 0, 0, int(w), int(h)
 
     def get_font(self, size):
         paths = [
@@ -405,15 +429,6 @@ class InvisibleMouse:
     def process_hand(self, hand_landmarks):
         wrist = hand_landmarks.landmark[0]
 
-        def get_coords(landmark_id):
-            lm = hand_landmarks.landmark[landmark_id]
-            return int(lm.x * self.cam_w), int(lm.y * self.cam_h)
-
-        ix, iy = get_coords(8)
-        mx, my = get_coords(12)
-        rx, ry = get_coords(16)
-        tx, ty = get_coords(4)
-
         fingers_folded = []
         for tip_idx, pip_idx in [(8, 6), (12, 10), (16, 14), (20, 18)]:
             tip_lm = hand_landmarks.landmark[tip_idx]
@@ -427,19 +442,18 @@ class InvisibleMouse:
         is_scroll = (not index_f) and middle_f and ring_f and (not pinky_f)
         is_fist = folded_count >= 3
         is_closing = (0 < folded_count < 3) and not is_scroll
+        open_palm = self.is_open_palm(hand_landmarks, fingers_folded)
 
-        # همیشه روی سبابه؛ فقط هنگام درگ فعال از کف دست استفاده کن
         prefer_palm = self.dragging
         anchor_x, anchor_y = self.cursor_anchor_point(hand_landmarks, prefer_palm=prefer_palm)
         mapped_x, mapped_y = self.map_to_screen(anchor_x, anchor_y)
         target_x, target_y, move_distance = self.smooth_cursor(mapped_x, mapped_y)
 
-        dist_single = math.hypot(tx - ix, ty - iy)
-        dist_double = math.hypot(tx - mx, ty - my)
-        dist_right = math.hypot(tx - rx, ty - ry)
-
         status = "Tracking hand"
         freeze_movement = False
+
+        if open_palm:
+            self.reset_pinch_latches()
 
         if is_scroll:
             freeze_movement = True
@@ -460,9 +474,9 @@ class InvisibleMouse:
         else:
             self.last_scroll_y = 0
 
-        # درگ با تأیید چند فریم تا پرش مشت باعث کرش/پرش نشود
         if is_fist:
             self.open_hold_frames = 0
+            self.reset_pinch_latches()
             if not self.dragging:
                 self.fist_hold_frames += 1
                 if self.fist_hold_frames >= 3:
@@ -487,7 +501,6 @@ class InvisibleMouse:
                 else:
                     self.open_hold_frames = 0
 
-        # هنگام نزدیک شدن برای کلیک، کرسر را قفل نکن تا روی سبابه بماند
         if not self.dragging and not is_scroll:
             if is_closing or self.fist_hold_frames > 0:
                 freeze_movement = True
@@ -508,28 +521,45 @@ class InvisibleMouse:
             self.prev_x, self.prev_y = final_x, final_y
             status = "Dragging" if self.dragging else "Moving"
         elif not freeze_movement:
-            self.prev_x = self.prev_x + (target_x - self.prev_x) * 0.08
-            self.prev_y = self.prev_y + (target_y - self.prev_y) * 0.08
+            self.prev_x = self.prev_x + (target_x - self.prev_x) * 0.12
+            self.prev_y = self.prev_y + (target_y - self.prev_y) * 0.12
             status = "Dragging" if self.dragging else "Tracking hand"
 
-        if not self.dragging and not is_fist and not is_scroll:
+        # پینچ نرمال‌شده با لبه: شست+سبابه / شست+میانی / شست+حلقه
+        if not self.dragging and not is_fist and not is_scroll and not open_palm:
+            r_idx = self.pinch_ratio(hand_landmarks, 8)
+            r_mid = self.pinch_ratio(hand_landmarks, 12)
+            r_ring = self.pinch_ratio(hand_landmarks, 16)
+            best_name, _ = min(
+                (("index", r_idx), ("middle", r_mid), ("ring", r_ring)),
+                key=lambda item: item[1],
+            )
+            edge_index = self.update_pinch_edge(
+                "_pinch_index", r_idx if best_name == "index" else 1.0
+            )
+            edge_middle = self.update_pinch_edge(
+                "_pinch_middle", r_mid if best_name == "middle" else 1.0
+            )
+            edge_ring = self.update_pinch_edge(
+                "_pinch_ring", r_ring if best_name == "ring" else 1.0
+            )
             curr_time = time.time()
-            if curr_time - self.last_action_time > 0.4:
+            if curr_time - self.last_action_time > 0.35:
                 try:
                     pyautogui.FAILSAFE = False
-                    if dist_single < self.px(30):
+                    if edge_index:
                         status = "Left click"
                         self.mark_test("click", "Left click")
                         self.last_action_time = curr_time
                         if not self.test_mode:
                             pyautogui.click()
-                    elif dist_double < self.px(30):
+                    elif edge_middle:
                         status = "Double click"
                         self.mark_test("double", "Double click")
                         self.last_action_time = curr_time
                         if not self.test_mode:
                             pyautogui.doubleClick()
-                    elif dist_right < self.px(45):
+                    elif edge_ring:
                         status = "Right click"
                         self.mark_test("right", "Right click")
                         self.last_action_time = curr_time
@@ -537,6 +567,8 @@ class InvisibleMouse:
                             pyautogui.rightClick()
                 except Exception:
                     pass
+        elif open_palm or is_fist or is_scroll:
+            self.reset_pinch_latches()
 
         if self.dragging:
             status = "Dragging"
