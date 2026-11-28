@@ -51,10 +51,11 @@ class TwoHandMouse:
         self.screen_ratio = self.screen_w / self.screen_h
 
         self.prev_x, self.prev_y = 0.0, 0.0
-        self.history_x = deque(maxlen=6)
-        self.history_y = deque(maxlen=6)
+        self.history_x = deque(maxlen=3)
+        self.history_y = deque(maxlen=3)
         self.cursor_initialized = False
-        self.move_deadzone = 1.8
+        self.move_deadzone = 0.8
+        self.last_anchor_px = None
         self.edge_pad = 3
         self.max_step = 70.0
         self.fist_hold_frames = 0
@@ -198,12 +199,25 @@ class TwoHandMouse:
         self.history_x.clear()
         self.history_y.clear()
         self.cursor_initialized = False
+        self.last_anchor_px = None
 
     def stable_palm_point(self, hand_landmarks):
         ids = (0, 5, 9, 13, 17)
         xs = [hand_landmarks.landmark[i].x for i in ids]
         ys = [hand_landmarks.landmark[i].y for i in ids]
         return (sum(xs) / len(xs)) * self.cam_w, (sum(ys) / len(ys)) * self.cam_h
+
+    def cursor_anchor_point(self, hand_landmarks, prefer_palm=False):
+        """کرسر دقیقاً نزدیک نوک سبابه؛ کمی بین سبابه و شست (ناحیه کلیک)."""
+        if prefer_palm:
+            return self.stable_palm_point(hand_landmarks)
+
+        tip = hand_landmarks.landmark[8]
+        thumb = hand_landmarks.landmark[4]
+
+        x = tip.x * 0.92 + thumb.x * 0.08
+        y = tip.y * 0.92 + thumb.y * 0.08
+        return x * self.cam_w, y * self.cam_h
 
     def map_to_screen(self, cam_x, cam_y):
         nx = (cam_x - self.margin_x) / max(1.0, float(self.box_w))
@@ -229,14 +243,14 @@ class TwoHandMouse:
             return avg_x, avg_y, 0.0
 
         raw_dist = math.hypot(avg_x - self.prev_x, avg_y - self.prev_y)
-        if raw_dist < 3.5:
-            alpha = 0.14
-        elif raw_dist < 12:
-            alpha = 0.30
-        elif raw_dist < 40:
-            alpha = 0.52
+        if raw_dist < 2.5:
+            alpha = 0.35
+        elif raw_dist < 10:
+            alpha = 0.55
+        elif raw_dist < 35:
+            alpha = 0.75
         else:
-            alpha = 0.78
+            alpha = 0.92
 
         target_x = self.prev_x + (avg_x - self.prev_x) * alpha
         target_y = self.prev_y + (avg_y - self.prev_y) * alpha
@@ -345,7 +359,6 @@ class TwoHandMouse:
         mx, my = self.get_coords(hand_landmarks, 12)
         rx, ry = self.get_coords(hand_landmarks, 16)
         tx, ty = self.get_coords(hand_landmarks, 4)
-        palm_cx, palm_cy = self.stable_palm_point(hand_landmarks)
 
         index_f, middle_f, ring_f, pinky_f = self.finger_states(hand_landmarks)
         folded_count = sum([index_f, middle_f, ring_f, pinky_f])
@@ -353,7 +366,10 @@ class TwoHandMouse:
         is_fist = folded_count >= 3
         is_closing = (0 < folded_count < 3) and not is_scroll
 
-        mapped_x, mapped_y = self.map_to_screen(palm_cx, palm_cy)
+        prefer_palm = self.dragging
+        anchor_x, anchor_y = self.cursor_anchor_point(hand_landmarks, prefer_palm=prefer_palm)
+        self.last_anchor_px = (int(anchor_x), int(anchor_y))
+        mapped_x, mapped_y = self.map_to_screen(anchor_x, anchor_y)
         target_x, target_y, move_distance = self.smooth_cursor(mapped_x, mapped_y)
 
         dist_single = math.hypot(tx - ix, ty - iy)
@@ -407,8 +423,6 @@ class TwoHandMouse:
 
         if not self.dragging and not is_scroll:
             if is_closing or self.fist_hold_frames > 0:
-                freeze_movement = True
-            elif dist_single < self.px(50) or dist_double < self.px(50) or dist_right < self.px(65):
                 freeze_movement = True
 
         if self.drag_start_grace > 0:
@@ -743,6 +757,10 @@ class TwoHandMouse:
                         (70, 70, 70),
                         1,
                     )
+                    if self.last_anchor_px is not None and saw_right:
+                        ax, ay = self.last_anchor_px
+                        cv2.circle(img, (ax, ay), 8, (0, 255, 120), 2)
+                        cv2.circle(img, (ax, ay), 3, (0, 255, 120), -1)
                     img = self.draw_feedback(img)
                     panel = self.draw_panel(right_status, left_status, hands_count)
                     display = cv2.hconcat([img, panel])
