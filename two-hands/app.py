@@ -44,23 +44,27 @@ class TwoHandMouse:
         self.hands = self.mp_hands.Hands(
             max_num_hands=2,
             model_complexity=0,
-            min_detection_confidence=0.65,
-            min_tracking_confidence=0.5,
+            min_detection_confidence=0.68,
+            min_tracking_confidence=0.55,
         )
 
         self.screen_x, self.screen_y, self.screen_w, self.screen_h = self._detect_screen()
         self.screen_ratio = self.screen_w / self.screen_h
 
         self.prev_x, self.prev_y = 0.0, 0.0
-        self.history_x = deque(maxlen=2)
-        self.history_y = deque(maxlen=2)
+        self.history_x = deque(maxlen=4)
+        self.history_y = deque(maxlen=4)
         self.cursor_initialized = False
-        self.move_deadzone = 0.8
+        self.move_deadzone = 0.6
         self.edge_pad = 3
-        self.max_step = 120.0
+        self.max_step = 95.0
+        # حساس ولی بدون پرش وحشی
+        self.sensitivity = 1.22
         self.fist_hold_frames = 0
         self.open_hold_frames = 0
         self.drag_start_grace = 0
+        self.hand_lost_frames = 0
+        self.hand_lost_limit = 18
         self.last_action_time = 0
         self.last_left_action_time = 0
         self.dragging = False
@@ -79,6 +83,10 @@ class TwoHandMouse:
         self._left_pinch_middle = False
         self._left_pinch_ring = False
         self._left_pinch_pinky = False
+        self._ema_cam_x = None
+        self._ema_cam_y = None
+        self._last_right_wrist = None
+        self._last_left_wrist = None
 
         self.window_name = "Two Hand Mouse Camera"
         self.panel_ratio = 0.40
@@ -87,7 +95,7 @@ class TwoHandMouse:
         self.panel_width = 400
         self.cam_w, self.cam_h = 640, 480
         self.ref_cam_w = 640
-        self.process_scale = 0.7
+        self.process_scale = 0.85
 
         self._font_cache = {}
         self._persian_cache = {}
@@ -193,12 +201,12 @@ class TwoHandMouse:
         return was_dragging
 
     def _apply_control_box(self):
-        # حاشیه کم‌تر = نگاشت نزدیک‌تر به حرکت واقعی دست
-        self.margin_x = max(24, int(self.cam_w * 0.10))
+        # کادر متعادل: حساس، ولی لبه‌ها زود اشباع نشوند (علت پرش)
+        self.margin_x = max(32, int(self.cam_w * 0.14))
         self.box_w = max(1, self.cam_w - (2 * self.margin_x))
         self.box_h = max(1, int(self.box_w / self.screen_ratio))
-        if self.box_h > self.cam_h - 16:
-            self.box_h = self.cam_h - 16
+        if self.box_h > self.cam_h - 20:
+            self.box_h = self.cam_h - 20
             self.box_w = max(1, int(self.box_h * self.screen_ratio))
             self.margin_x = max(0, (self.cam_w - self.box_w) // 2)
         self.margin_y = max(0, (self.cam_h - self.box_h) // 2)
@@ -220,6 +228,43 @@ class TwoHandMouse:
         self.history_x.clear()
         self.history_y.clear()
         self.cursor_initialized = False
+        self._ema_cam_x = None
+        self._ema_cam_y = None
+
+    def note_hand_seen(self):
+        self.hand_lost_frames = 0
+
+    def note_hand_lost(self):
+        """فقط بعد از چند فریم متوالی ریست کن تا قطع لحظه‌ای باعث پرش نشود."""
+        self.hand_lost_frames += 1
+        if self.hand_lost_frames == 1:
+            self.reset_pinch_latches()
+        if self.hand_lost_frames >= self.hand_lost_limit:
+            if self.dragging:
+                self.end_drag()
+            self.reset_cursor_tracking()
+            self._last_right_wrist = None
+            self.hand_lost_frames = self.hand_lost_limit
+
+    def resolve_hand_side(self, hand_landmarks, labeled_side, score):
+        """چسبندگی چپ/راست تا هیبریدی تشخیص عوض نشود."""
+        wrist_x = hand_landmarks.landmark[0].x
+        if score >= 0.82:
+            side = labeled_side
+        elif self._last_right_wrist is not None and abs(wrist_x - self._last_right_wrist) < 0.20:
+            side = "Right"
+        elif self._last_left_wrist is not None and abs(wrist_x - self._last_left_wrist) < 0.20:
+            side = "Left"
+        elif score >= 0.55:
+            side = labeled_side
+        else:
+            side = "Right" if wrist_x >= 0.5 else "Left"
+
+        if side == "Right":
+            self._last_right_wrist = wrist_x
+        else:
+            self._last_left_wrist = wrist_x
+        return side
 
     def stable_palm_point(self, hand_landmarks):
         ids = (0, 5, 9, 13, 17)
@@ -228,20 +273,29 @@ class TwoHandMouse:
         return (sum(xs) / len(xs)) * self.cam_w, (sum(ys) / len(ys)) * self.cam_h
 
     def cursor_anchor_point(self, hand_landmarks, prefer_palm=False):
-        """نقطه کنترل نزدیک نوک سبابه (کمی پایدارتر از tip خام)."""
+        """نوک سبابه با EMA تا لرزش landmark باعث پرش نشود."""
         if prefer_palm:
-            return self.stable_palm_point(hand_landmarks)
+            cam_x, cam_y = self.stable_palm_point(hand_landmarks)
+        else:
+            tip = hand_landmarks.landmark[8]
+            dip = hand_landmarks.landmark[7]
+            cam_x = (tip.x * 0.82 + dip.x * 0.18) * self.cam_w
+            cam_y = (tip.y * 0.82 + dip.y * 0.18) * self.cam_h
 
-        tip = hand_landmarks.landmark[8]
-        dip = hand_landmarks.landmark[7]
-        x = tip.x * 0.88 + dip.x * 0.12
-        y = tip.y * 0.88 + dip.y * 0.12
-        return x * self.cam_w, y * self.cam_h
+        if self._ema_cam_x is None:
+            self._ema_cam_x, self._ema_cam_y = cam_x, cam_y
+        else:
+            self._ema_cam_x = self._ema_cam_x * 0.35 + cam_x * 0.65
+            self._ema_cam_y = self._ema_cam_y * 0.35 + cam_y * 0.65
+        return self._ema_cam_x, self._ema_cam_y
 
     def map_to_screen(self, cam_x, cam_y):
-        """نگاشت داخل کادر کنترل → مانیتور اصلی (دقیق‌تر و نزدیک‌تر به حرکت دست)."""
+        """نگاشت کادر کنترل → صفحه با ضریب حساسیت حول مرکز."""
         nx = (cam_x - self.margin_x) / max(1.0, float(self.box_w))
         ny = (cam_y - self.margin_y) / max(1.0, float(self.box_h))
+        gain = getattr(self, "sensitivity", 1.0)
+        nx = 0.5 + (nx - 0.5) * gain
+        ny = 0.5 + (ny - 0.5) * gain
         nx = 0.0 if nx < 0.0 else 1.0 if nx > 1.0 else nx
         ny = 0.0 if ny < 0.0 else 1.0 if ny > 1.0 else ny
         screen_x = self.screen_x + nx * (self.screen_w - 1)
@@ -297,13 +351,18 @@ class TwoHandMouse:
             self.cursor_initialized = True
             return avg_x, avg_y, 0.0
 
+        # پرش‌های بزرگ را آرام بگیر؛ حرکت عادی را نرم و پایدار نگه دار
         raw_dist = math.hypot(avg_x - self.prev_x, avg_y - self.prev_y)
-        if raw_dist < 2:
+        if raw_dist < 1.5:
+            alpha = 0.32
+        elif raw_dist < 10:
             alpha = 0.55
-        elif raw_dist < 12:
-            alpha = 0.78
+        elif raw_dist < 40:
+            alpha = 0.70
+        elif raw_dist < 120:
+            alpha = 0.45
         else:
-            alpha = 0.92
+            alpha = 0.22
 
         target_x = self.prev_x + (avg_x - self.prev_x) * alpha
         target_y = self.prev_y + (avg_y - self.prev_y) * alpha
@@ -489,8 +548,8 @@ class TwoHandMouse:
             self.prev_x, self.prev_y = final_x, final_y
             status = "Dragging" if self.dragging else "Moving"
         elif not freeze_movement:
-            self.prev_x = self.prev_x + (target_x - self.prev_x) * 0.12
-            self.prev_y = self.prev_y + (target_y - self.prev_y) * 0.12
+            self.prev_x = self.prev_x + (target_x - self.prev_x) * 0.28
+            self.prev_y = self.prev_y + (target_y - self.prev_y) * 0.28
             status = "Dragging" if self.dragging else "Right: tracking"
 
         # پینچ نرمال‌شده: شست+سبابه=کلیک چپ، شست+میانی=دوبل، شست+حلقه=کلیک راست
@@ -861,11 +920,9 @@ class TwoHandMouse:
                         for hand_landmarks, handedness in zip(
                             results.multi_hand_landmarks, results.multi_handedness
                         ):
-                            hand_side = handedness.classification[0].label
+                            labeled = handedness.classification[0].label
                             score = handedness.classification[0].score
-                            if score < 0.70:
-                                wrist_x = hand_landmarks.landmark[0].x
-                                hand_side = "Right" if wrist_x >= 0.5 else "Left"
+                            hand_side = self.resolve_hand_side(hand_landmarks, labeled, score)
 
                             # رسم اسکلت یکی‌درمیان تا CPU کمتر درگیر شود
                             if self._frame_i % 2 == 0:
@@ -883,11 +940,19 @@ class TwoHandMouse:
                                 self.label_hand(img, hand_landmarks, "LEFT", (100, 180, 255))
                                 left_status = self.handle_left_hand(hand_landmarks)
 
-                    if not saw_right:
-                        if self.dragging:
-                            self.end_drag()
-                        self.reset_cursor_tracking()
+                    if saw_right:
+                        self.note_hand_seen()
+                    else:
+                        self.note_hand_lost()
 
+                    # کادر کنترل (منطقه حساس حرکت موس)
+                    cv2.rectangle(
+                        img,
+                        (self.margin_x, self.margin_y),
+                        (self.margin_x + self.box_w, self.margin_y + self.box_h),
+                        (70, 90, 110),
+                        1,
+                    )
                     img = self.draw_feedback(img)
                     panel = self.draw_panel(right_status, left_status, hands_count)
                     display = cv2.hconcat([img, panel])

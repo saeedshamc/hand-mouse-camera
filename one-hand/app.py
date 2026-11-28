@@ -28,29 +28,36 @@ GESTURE_TESTS = [
 class InvisibleMouse:
     def __init__(self):
         self.mp_hands = mp.solutions.hands
+        # سبک‌تر + tracking پایدارتر تا هی قطع/وصل و کرش نشود
         self.hands = self.mp_hands.Hands(
             max_num_hands=1,
-            model_complexity=1,
-            min_detection_confidence=0.75,
-            min_tracking_confidence=0.75,
+            model_complexity=0,
+            min_detection_confidence=0.65,
+            min_tracking_confidence=0.55,
         )
 
         self.screen_x, self.screen_y, self.screen_w, self.screen_h = self._detect_screen()
         self.screen_ratio = self.screen_w / self.screen_h
 
         self.prev_x, self.prev_y = 0.0, 0.0
-        self.history_x = deque(maxlen=2)
-        self.history_y = deque(maxlen=2)
+        self.history_x = deque(maxlen=4)
+        self.history_y = deque(maxlen=4)
         self.cursor_initialized = False
-        self.move_deadzone = 0.8
+        self.move_deadzone = 0.6
         self.edge_pad = 3
-        self.max_step = 120.0
+        self.max_step = 95.0
+        # حساس ولی بدون پرش وحشی
+        self.sensitivity = 1.22
         self.fist_hold_frames = 0
         self.open_hold_frames = 0
         self.drag_start_grace = 0
+        self.hand_lost_frames = 0
+        self.hand_lost_limit = 18
         self._pinch_index = False
         self._pinch_middle = False
         self._pinch_ring = False
+        self._ema_cam_x = None
+        self._ema_cam_y = None
 
         self.last_action_time = 0
         self.dragging = False
@@ -68,12 +75,27 @@ class InvisibleMouse:
         self.panel_width = 380
         self.cam_w, self.cam_h = 640, 480
         self.ref_cam_w = 640
+        self.process_scale = 0.85
 
-        self.cap = cv2.VideoCapture(0)
+        self._font_cache = {}
+        self._panel_cache = None
+        self._panel_cache_key = None
+        self._frame_i = 0
+        self._content_aspect = 1.0
+
+        if platform.system() == "Windows":
+            self.cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+            if not self.cap.isOpened():
+                self.cap = cv2.VideoCapture(0)
+        else:
+            self.cap = cv2.VideoCapture(0)
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.cam_w)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.cam_h)
-        self.cap.set(cv2.CAP_PROP_FPS, 60)
-        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        self.cap.set(cv2.CAP_PROP_FPS, 30)
+        try:
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception:
+            pass
 
         self._window_ready = False
         self._apply_control_box()
@@ -161,12 +183,12 @@ class InvisibleMouse:
         return was_dragging
 
     def _apply_control_box(self):
-        # حاشیه کم‌تر = نگاشت نزدیک‌تر به حرکت واقعی دست
-        self.margin_x = max(24, int(self.cam_w * 0.10))
+        # کادر متعادل: حساس، ولی لبه‌ها زود اشباع نشوند (علت پرش)
+        self.margin_x = max(32, int(self.cam_w * 0.14))
         self.box_w = max(1, self.cam_w - (2 * self.margin_x))
         self.box_h = max(1, int(self.box_w / self.screen_ratio))
-        if self.box_h > self.cam_h - 16:
-            self.box_h = self.cam_h - 16
+        if self.box_h > self.cam_h - 20:
+            self.box_h = self.cam_h - 20
             self.box_w = max(1, int(self.box_h * self.screen_ratio))
             self.margin_x = max(0, (self.cam_w - self.box_w) // 2)
         self.margin_y = max(0, (self.cam_h - self.box_h) // 2)
@@ -188,6 +210,22 @@ class InvisibleMouse:
         self.history_x.clear()
         self.history_y.clear()
         self.cursor_initialized = False
+        self._ema_cam_x = None
+        self._ema_cam_y = None
+
+    def note_hand_seen(self):
+        self.hand_lost_frames = 0
+
+    def note_hand_lost(self):
+        """فقط بعد از چند فریم متوالی ریست کن تا قطع لحظه‌ای باعث پرش نشود."""
+        self.hand_lost_frames += 1
+        if self.hand_lost_frames == 1:
+            self.reset_pinch_latches()
+        if self.hand_lost_frames >= self.hand_lost_limit:
+            if self.dragging:
+                self.end_drag()
+            self.reset_cursor_tracking()
+            self.hand_lost_frames = self.hand_lost_limit
 
     def stable_palm_point(self, hand_landmarks):
         # میانگین مچ + مفصل‌های MCP برای درگ/مشت پایدارتر
@@ -197,20 +235,29 @@ class InvisibleMouse:
         return (sum(xs) / len(xs)) * self.cam_w, (sum(ys) / len(ys)) * self.cam_h
 
     def cursor_anchor_point(self, hand_landmarks, prefer_palm=False):
-        """نقطه کنترل نزدیک نوک سبابه (کمی پایدارتر از tip خام)."""
+        """نوک سبابه با EMA تا لرزش landmark باعث پرش نشود."""
         if prefer_palm:
-            return self.stable_palm_point(hand_landmarks)
+            cam_x, cam_y = self.stable_palm_point(hand_landmarks)
+        else:
+            tip = hand_landmarks.landmark[8]
+            dip = hand_landmarks.landmark[7]
+            cam_x = (tip.x * 0.82 + dip.x * 0.18) * self.cam_w
+            cam_y = (tip.y * 0.82 + dip.y * 0.18) * self.cam_h
 
-        tip = hand_landmarks.landmark[8]
-        dip = hand_landmarks.landmark[7]
-        x = tip.x * 0.88 + dip.x * 0.12
-        y = tip.y * 0.88 + dip.y * 0.12
-        return x * self.cam_w, y * self.cam_h
+        if self._ema_cam_x is None:
+            self._ema_cam_x, self._ema_cam_y = cam_x, cam_y
+        else:
+            self._ema_cam_x = self._ema_cam_x * 0.35 + cam_x * 0.65
+            self._ema_cam_y = self._ema_cam_y * 0.35 + cam_y * 0.65
+        return self._ema_cam_x, self._ema_cam_y
 
     def map_to_screen(self, cam_x, cam_y):
-        """نگاشت داخل کادر کنترل → مانیتور اصلی (دقیق‌تر و نزدیک‌تر به حرکت دست)."""
+        """نگاشت کادر کنترل → صفحه با ضریب حساسیت حول مرکز."""
         nx = (cam_x - self.margin_x) / max(1.0, float(self.box_w))
         ny = (cam_y - self.margin_y) / max(1.0, float(self.box_h))
+        gain = getattr(self, "sensitivity", 1.0)
+        nx = 0.5 + (nx - 0.5) * gain
+        ny = 0.5 + (ny - 0.5) * gain
         nx = 0.0 if nx < 0.0 else 1.0 if nx > 1.0 else nx
         ny = 0.0 if ny < 0.0 else 1.0 if ny > 1.0 else ny
         screen_x = self.screen_x + nx * (self.screen_w - 1)
@@ -264,13 +311,18 @@ class InvisibleMouse:
             self.cursor_initialized = True
             return avg_x, avg_y, 0.0
 
+        # پرش‌های بزرگ را آرام بگیر؛ حرکت عادی را نرم و پایدار نگه دار
         raw_dist = math.hypot(avg_x - self.prev_x, avg_y - self.prev_y)
-        if raw_dist < 2:
+        if raw_dist < 1.5:
+            alpha = 0.32
+        elif raw_dist < 10:
             alpha = 0.55
-        elif raw_dist < 12:
-            alpha = 0.78
+        elif raw_dist < 40:
+            alpha = 0.70
+        elif raw_dist < 120:
+            alpha = 0.45
         else:
-            alpha = 0.92
+            alpha = 0.22
 
         target_x = self.prev_x + (avg_x - self.prev_x) * alpha
         target_y = self.prev_y + (avg_y - self.prev_y) * alpha
@@ -278,7 +330,9 @@ class InvisibleMouse:
         return target_x, target_y, move_distance
 
     def setup_window(self, content_w, content_h):
+        # WINDOW_NORMAL تا Maximize/Resize پایدار بماند (مثل نسخه دو دست)
         cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
+        self._content_aspect = max(0.5, content_w / float(max(1, content_h)))
         target_w = int(min(max(content_w, 900), self.screen_w * 0.75))
         target_h = int(content_h * (target_w / float(content_w)))
         target_h = int(min(target_h, self.screen_h * 0.80))
@@ -288,6 +342,7 @@ class InvisibleMouse:
     def show_frame(self, display):
         if not self._window_ready:
             self.setup_window(display.shape[1], display.shape[0])
+        # بدون letterbox دستی؛ تمام‌صفحه/ریسایز را OpenCV مدیریت می‌کند
         try:
             cv2.imshow(self.window_name, display)
         except Exception:
@@ -311,16 +366,22 @@ class InvisibleMouse:
         return 0, 0, int(w), int(h)
 
     def get_font(self, size):
+        cached = self._font_cache.get(size)
+        if cached is not None:
+            return cached
         paths = [
             r"C:\Windows\Fonts\tahoma.ttf",
             r"C:\Windows\Fonts\segoeui.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         ]
+        font = ImageFont.load_default()
         for path in paths:
             if os.path.exists(path):
-                return ImageFont.truetype(path, size)
-        return ImageFont.load_default()
+                font = ImageFont.truetype(path, size)
+                break
+        self._font_cache[size] = font
+        return font
 
     def persian_text(self, text):
         return get_display(arabic_reshaper.reshape(text))
@@ -329,6 +390,7 @@ class InvisibleMouse:
         self.last_detected = label_en
         self.feedback_text = label_en
         self.feedback_until = time.time() + 1.2
+        self._panel_cache = None
         if key in self.test_passed:
             self.test_passed[key] = True
 
@@ -336,8 +398,22 @@ class InvisibleMouse:
         self.test_passed = {key: False for key, _, _ in GESTURE_TESTS}
         self.feedback_text = "Tests reset"
         self.feedback_until = time.time() + 1.0
+        self._panel_cache = None
 
     def draw_panel(self, status):
+        # کش پنل تا هر فریم PIL سنگین نشود (علت هنگ/کرش حس‌شده)
+        passed_key = tuple(sorted((k, v) for k, v in self.test_passed.items()))
+        cache_key = (
+            status,
+            self.test_mode,
+            self.cam_h,
+            self.panel_width,
+            passed_key if self.test_mode else None,
+            self.feedback_text if time.time() < self.feedback_until else "",
+        )
+        if cache_key == self._panel_cache_key and self._panel_cache is not None:
+            return self._panel_cache
+
         panel_h = max(self.cam_h, 360)
         panel = Image.new("RGB", (self.panel_width, panel_h), (22, 26, 32))
         draw = ImageDraw.Draw(panel)
@@ -404,6 +480,8 @@ class InvisibleMouse:
         panel_bgr = cv2.cvtColor(np.array(panel), cv2.COLOR_RGB2BGR)
         if panel_bgr.shape[0] != self.cam_h:
             panel_bgr = cv2.resize(panel_bgr, (self.panel_width, self.cam_h), interpolation=cv2.INTER_AREA)
+        self._panel_cache = panel_bgr
+        self._panel_cache_key = cache_key
         return panel_bgr
 
     def draw_feedback(self, img):
@@ -521,8 +599,8 @@ class InvisibleMouse:
             self.prev_x, self.prev_y = final_x, final_y
             status = "Dragging" if self.dragging else "Moving"
         elif not freeze_movement:
-            self.prev_x = self.prev_x + (target_x - self.prev_x) * 0.12
-            self.prev_y = self.prev_y + (target_y - self.prev_y) * 0.12
+            self.prev_x = self.prev_x + (target_x - self.prev_x) * 0.28
+            self.prev_y = self.prev_y + (target_y - self.prev_y) * 0.28
             status = "Dragging" if self.dragging else "Tracking hand"
 
         # پینچ نرمال‌شده با لبه: شست+سبابه / شست+میانی / شست+حلقه
@@ -579,29 +657,49 @@ class InvisibleMouse:
         try:
             while self.cap.isOpened():
                 try:
-                    success, img = self.cap.read()
+                    # بافر قدیمی دوربین را دور بریز تا تأخیر/پرش کمتر شود
+                    self.cap.grab()
+                    success, img = self.cap.retrieve()
                     if not success:
-                        continue
+                        success, img = self.cap.read()
+                        if not success:
+                            time.sleep(0.01)
+                            continue
 
                     img = cv2.flip(img, 1)
                     self.sync_frame_size(img)
-                    img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                    self._frame_i += 1
+
+                    proc_w = max(160, int(self.cam_w * self.process_scale))
+                    proc_h = max(120, int(self.cam_h * self.process_scale))
+                    small = cv2.resize(img, (proc_w, proc_h), interpolation=cv2.INTER_LINEAR)
+                    img_rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+                    img_rgb.flags.writeable = False
                     results = self.hands.process(img_rgb)
+                    img_rgb.flags.writeable = True
                     status = "Waiting for hand"
 
                     if results.multi_hand_landmarks:
+                        self.note_hand_seen()
                         for hand_landmarks in results.multi_hand_landmarks:
-                            mp.solutions.drawing_utils.draw_landmarks(
-                                img,
-                                hand_landmarks,
-                                self.mp_hands.HAND_CONNECTIONS,
-                            )
+                            if self._frame_i % 2 == 0:
+                                mp.solutions.drawing_utils.draw_landmarks(
+                                    img,
+                                    hand_landmarks,
+                                    self.mp_hands.HAND_CONNECTIONS,
+                                )
                             status = self.process_hand(hand_landmarks)
                     else:
-                        if self.dragging:
-                            self.end_drag()
-                        self.reset_cursor_tracking()
+                        self.note_hand_lost()
 
+                    # کادر کنترل (منطقه حساس حرکت موس)
+                    cv2.rectangle(
+                        img,
+                        (self.margin_x, self.margin_y),
+                        (self.margin_x + self.box_w, self.margin_y + self.box_h),
+                        (70, 90, 110),
+                        1,
+                    )
                     img = self.draw_feedback(img)
                     panel = self.draw_panel(status)
                     display = cv2.hconcat([img, panel])
@@ -612,18 +710,23 @@ class InvisibleMouse:
                         break
                     if key in (ord("t"), ord("T")):
                         self.test_mode = not self.test_mode
+                        self._panel_cache = None
                         if self.dragging:
                             self.end_drag()
                         self.feedback_text = "TEST MODE ON" if self.test_mode else "LIVE MODE ON"
                         self.feedback_until = time.time() + 1.2
                     if key in (ord("r"), ord("R")) and self.test_mode:
                         self.reset_tests()
+                        self._panel_cache = None
+                except SystemExit:
+                    break
                 except KeyboardInterrupt:
                     raise
                 except Exception:
                     # یک فریم خراب نباید کل برنامه را ببندد
                     if self.dragging:
                         self.end_drag()
+                    time.sleep(0.005)
                     continue
 
         except KeyboardInterrupt:
@@ -631,6 +734,10 @@ class InvisibleMouse:
         finally:
             if self.dragging:
                 self.end_drag()
+            try:
+                self.hands.close()
+            except Exception:
+                pass
             self.cap.release()
             cv2.destroyAllWindows()
             print("\n[-] Shutting down. Goodbye!")
