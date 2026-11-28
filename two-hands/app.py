@@ -707,8 +707,15 @@ class TwoHandMouse:
                         for hand_landmarks, handedness in zip(
                             results.multi_hand_landmarks, results.multi_handedness
                         ):
-                            label = handedness.classification[0].label
-                            mirrored = "Right" if label == "Left" else "Left"
+                            # تصویر از قبل آینه شده؛ MediaPipe هم برای selfie/mirror طراحی شده.
+                            # پس برچسب را دوباره برعکس نکن (قبلاً باعث جابه‌جایی چپ/راست می‌شد).
+                            hand_side = handedness.classification[0].label  # "Left" | "Right"
+                            score = handedness.classification[0].score
+
+                            # اگر اطمینان کم بود، از موقعیت مچ در تصویر آینه‌ای کمک بگیر
+                            if score < 0.75:
+                                wrist_x = hand_landmarks.landmark[0].x
+                                hand_side = "Right" if wrist_x >= 0.5 else "Left"
 
                             mp.solutions.drawing_utils.draw_landmarks(
                                 img,
@@ -716,7 +723,7 @@ class TwoHandMouse:
                                 self.mp_hands.HAND_CONNECTIONS,
                             )
 
-                            if mirrored == "Right":
+                            if hand_side == "Right":
                                 saw_right = True
                                 self.label_hand(img, hand_landmarks, "RIGHT", (100, 200, 255))
                                 right_status = self.handle_right_hand(hand_landmarks)
