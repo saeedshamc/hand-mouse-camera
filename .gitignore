@@ -4,6 +4,11 @@ venv/
 env/
 one-hand/.venv/
 two-hands/.venv/
+air-whiteboard/.venv/
+vision-windows/.venv/
+accessibility-mouse/.venv/
+air-whiteboard/saves/*.png
+!air-whiteboard/saves/.gitkeep
 
 # Python bytecode and caches
 __pycache__/
