@@ -16,6 +16,8 @@ build/
 dist/
 *.egg-info/
 *.egg
+*.spec
+*.manifest
 
 # Environment variables and local settings
 .env

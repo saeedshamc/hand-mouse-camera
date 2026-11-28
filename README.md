@@ -4,32 +4,33 @@
   <a href="#english">English</a> | <a href="#فارسی">فارسی</a>
 </p>
 
-> **[English](#english) | [فارسی](#فارسی)**
-
 ## English
 
-**Hand Mouse Camera** is a Windows Python application that uses a webcam and MediaPipe hand tracking to control the mouse with hand gestures.
+Control the mouse with webcam hand tracking. Two apps are included:
+
+| App | File | Description |
+|---|---|---|
+| One hand | `app.py` | Cursor, click, drag, scroll |
+| Two hands | `app_two_hands.py` | Right hand = mouse, Left hand = shortcuts |
 
 ### Features
 
-- Move the cursor using the palm position
-- Smooth cursor movement
-- Single, double, and right-click gestures
-- Drag-and-drop support
-- Vertical scrolling
-- Multi-monitor and virtual-desktop coordinate support
 - Live mirrored camera preview
-- Side panel with English and Persian gesture instructions
-- Real-time status for scrolling, dragging, and clicking
+- Clean bilingual side panel (EN / FA)
+- **Test mode** to practice gestures safely (no real mouse/system actions)
+- Smooth cursor movement
+- Windows EXE and Linux binary build scripts
 
 ### Requirements
 
-- Windows
-- Python 3.10 or later
-- A webcam
-- Camera permission for the Python process
+- Windows 10/11 or Linux (X11 desktop recommended)
+- Python 3.10+
+- Webcam
+- Camera permission for the process
 
 ### Installation
+
+**Windows (PowerShell)**
 
 ```powershell
 git clone https://github.com/saeedshamc/hand-mouse-camera.git
@@ -40,85 +41,163 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-If PowerShell blocks virtual-environment activation, run:
+**Linux**
 
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\.venv\Scripts\Activate.ps1
+```bash
+git clone https://github.com/saeedshamc/hand-mouse-camera.git
+cd hand-mouse-camera
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -r requirements.txt
 ```
-
-To deactivate the virtual environment when finished:
-
-```powershell
-deactivate
-```
-
-The `.venv` directory is local only and is excluded from Git by `.gitignore`.
 
 ### Usage
 
-```powershell
+```bash
+# One hand
 python app.py
+
+# Two hands
+python app_two_hands.py
 ```
 
-Keep a hand visible to the camera and use the following gestures:
+#### Keyboard shortcuts (both apps)
+
+| Key | Action |
+|---|---|
+| `T` | Toggle **TEST** / **LIVE** mode |
+| `N` | Next guide/test page (two-hand app) |
+| `R` | Reset test checklist (in TEST mode) |
+| `Q` / `ESC` | Exit |
+
+#### Test mode
+
+1. Press `T` to enter **TEST** mode.
+2. Perform each gesture in front of the camera.
+3. When a gesture is recognized, it appears on screen and gets checked `[OK]` in the panel.
+4. In TEST mode, actions are **detected only** — mouse clicks and shortcuts are not executed.
+5. Press `T` again to return to **LIVE** mode.
+
+### One-hand gestures (`app.py`)
 
 | Gesture | Action |
 |---|---|
-| Move the palm | Move the cursor |
-| Bring the thumb close to the index finger | Left click |
-| Bring the thumb close to the middle finger | Double click |
-| Bring the thumb close to the ring finger | Right click |
-| Fold three or more fingers | Start drag |
-| Open the hand again | End drag |
-| Index and pinky raised, middle and ring fingers folded | Scroll by moving the hand vertically |
+| Move palm | Move cursor |
+| Thumb + Index | Left click |
+| Thumb + Middle | Double click |
+| Thumb + Ring | Right click |
+| Fold 3+ fingers | Start drag |
+| Open hand | End drag |
+| Index + Pinky up | Scroll |
 
-Press `Ctrl+C` in the terminal to stop the application.
+### Two-hand gestures (`app_two_hands.py`)
+
+**Right hand — mouse**
+
+| Gesture | Action |
+|---|---|
+| Move palm | Move cursor |
+| Thumb + Index | Left click |
+| Thumb + Middle | Double click |
+| Thumb + Ring | Right click |
+| Fist 3+ | Drag |
+| Index + Pinky | Scroll |
+
+**Left hand — shortcuts**
+
+| Gesture | Action |
+|---|---|
+| Fist | Copy |
+| Thumb + Index | Paste |
+| Thumb + Middle | Cut |
+| Victory (Index + Middle) | Undo |
+| Index only | Volume up |
+| Pinky only | Volume down |
+| Index + Pinky | Alt+Tab |
+| 3 fingers vertical move | Zoom in/out |
+| Thumb + Ring | Lock / unlock mouse |
+| Thumb + Pinky | Screenshot |
+
+### Build EXE / binaries
+
+Install build dependencies:
+
+```bash
+pip install -r requirements-build.txt
+```
+
+**Windows EXE**
+
+```powershell
+.\build_windows.ps1
+```
+
+Outputs:
+
+- `dist\HandMouse\HandMouse.exe`
+- `dist\HandMouseTwoHands\HandMouseTwoHands.exe`
+
+**Linux binary**
+
+```bash
+chmod +x build_linux.sh
+./build_linux.sh
+```
+
+Outputs:
+
+- `dist/HandMouse/HandMouse`
+- `dist/HandMouseTwoHands/HandMouseTwoHands`
+
+> Build on the same OS you want to run on. A Windows EXE will not run on Linux and vice versa.
 
 ### Troubleshooting
 
-- If the camera is not detected, close applications that may already be using it and run the script again.
-- Use the webcam in a bright, evenly lit area for more reliable hand tracking.
-- Keep the entire hand visible inside the camera frame.
-- If MediaPipe installation fails, confirm that you are using a supported Python version and that `pip` is up to date.
+- Close other apps using the webcam if the camera fails to open.
+- Use even lighting and keep the full hand inside the frame.
+- On Linux, prefer X11; Wayland may limit mouse automation.
+- If MediaPipe install fails, confirm Python 3.10+ and an updated `pip`.
 
-### Project Structure
+### Project structure
 
 ```text
-app.py           # Main application
-requirements.txt # Python dependencies
-.gitignore       # Local and generated files excluded from Git
-LICENSE          # MIT License
-README.md        # English and Persian documentation
+app.py                 # One-hand app + test mode
+app_two_hands.py       # Two-hand app + test mode
+requirements.txt       # Runtime dependencies
+requirements-build.txt # PyInstaller build dependencies
+build_windows.ps1      # Windows EXE builder
+build_linux.sh         # Linux binary builder
+README.md
+LICENSE
 ```
 
 ### License
 
-This project is licensed under the [MIT License](LICENSE).
+MIT — see [LICENSE](LICENSE).
 
 ---
 
 ## فارسی
 
-**Hand Mouse Camera** یک برنامهٔ پایتونی برای ویندوز است که با استفاده از وب‌کم و MediaPipe دست‌گیری اشاره‌های دست را تشخیص می‌دهد و ماوس را کنترل می‌کند.
+کنترل ماوس با وب‌کم و تشخیص دست. دو برنامه جدا دارید:
+
+| برنامه | فایل | توضیح |
+|---|---|---|
+| یک دست | `app.py` | حرکت، کلیک، درگ، اسکرول |
+| دو دست | `app_two_hands.py` | دست راست = ماوس، دست چپ = میانبرها |
 
 ### قابلیت‌ها
 
-- حرکت مکان‌نما با موقعیت کف دست
-- حرکت نرم و هموار مکان‌نما
-- کلیک چپ، کلیک دوبل و کلیک راست
-- پشتیبانی از Drag and Drop
-- اسکرول عمودی
-- پشتیبانی از مختصات چند مانیتوره و دسکتاپ مجازی
-
-### پیش‌نیازها
-
-- ویندوز
-- پایتون نسخهٔ 3.10 یا جدیدتر
-- وب‌کم
-- مجوز دسترسی دوربین برای پردازش پایتون
+- پیش‌نمایش زنده و آینه‌ای دوربین
+- پنل راهنمای دو زبانه و تمیز
+- **حالت تست** برای تمرین ژست‌ها بدون اجرای واقعی روی سیستم
+- حرکت نرم مکان‌نما
+- اسکریپت ساخت EXE ویندوز و باینری لینوکس
 
 ### نصب
+
+**ویندوز**
 
 ```powershell
 git clone https://github.com/saeedshamc/hand-mouse-camera.git
@@ -129,56 +208,61 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-اگر پاورشل از فعال‌سازی محیط مجازی جلوگیری کرد، اجرا کنید:
+**لینوکس**
 
-```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-.\.venv\Scripts\Activate.ps1
+```bash
+git clone https://github.com/saeedshamc/hand-mouse-camera.git
+cd hand-mouse-camera
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -r requirements.txt
 ```
-
-پس از پایان کار، محیط مجازی را این‌گونه غیرفعال کنید:
-
-```powershell
-deactivate
-```
-
-پوشهٔ `.venv` محیطی محلی است و توسط `.gitignore` از Git کنار گذاشته می‌شود.
 
 ### اجرا
 
-```powershell
+```bash
 python app.py
+python app_two_hands.py
 ```
 
-دست خود را مقابل دوربین نگه دارید و از اشاره‌های زیر استفاده کنید:
+#### کلیدها
 
-| اشارهٔ دست | عملکرد |
+| کلید | کار |
 |---|---|
-| حرکت دادن کف دست | حرکت مکان‌نما |
-| نزدیک کردن انگشت شست به انگشت اشاره | کلیک چپ |
-| نزدیک کردن انگشت شست به انگشت میانه | کلیک دوبل |
-| نزدیک کردن انگشت شست به انگشت حلقه | کلیک راست |
-| جمع کردن سه انگشت یا بیشتر | شروع کشیدن و رها کردن |
-| باز کردن دوبارهٔ دست | پایان کشیدن |
-| بالا نگه‌داشتن اشاره و صورتی و جمع کردن میانه و حلقه | اسکرول عمودی با حرکت دست |
+| `T` | سوییچ بین حالت **TEST** و **LIVE** |
+| `N` | صفحه بعدی راهنما/تست (نسخه دو دست) |
+| `R` | ریست چک‌لیست تست |
+| `Q` / `ESC` | خروج |
 
-برای توقف برنامه، در ترمینال `Ctrl+C` را فشار دهید.
+#### حالت تست
 
-### رفع مشکلات
+1. کلید `T` را بزنید تا وارد **TEST** شوید.
+2. هر ژست را مقابل دوربین انجام دهید.
+3. وقتی تشخیص داده شد، روی تصویر نمایش داده می‌شود و در پنل `[OK]` می‌خورد.
+4. در حالت تست، کلیک و میانبرها **اجرا نمی‌شوند**؛ فقط تشخیص تمرین می‌شود.
+5. دوباره `T` را بزنید تا به حالت **LIVE** برگردید.
 
-- اگر دوربین شناسایی نشد، برنامه‌هایی را که از دوربین استفاده می‌کنند ببندید و اسکریپت را دوباره اجرا کنید.
-- برای تشخیص بهتر دست، از نور مناسب و یکنواخت استفاده کنید.
-- تمام دست را در قاب دوربین نگه دارید.
-- اگر نصب MediaPipe شکست خورد، مطمئن شوید از نسخهٔ پایتون پشتیبانی‌شده استفاده می‌کنید و `pip` به‌روز است.
+### ساخت خروجی ویندوز / لینوکس
 
-### ساختار پروژه
-
-```text
-app.py           # برنامهٔ اصلی
-requirements.txt # وابستگی‌های پایتون
-LICENSE          # مجوز MIT
-README.md        # مستندات انگلیسی و فارسی
+```bash
+pip install -r requirements-build.txt
 ```
+
+ویندوز:
+
+```powershell
+.\build_windows.ps1
+```
+
+لینوکس:
+
+```bash
+chmod +x build_linux.sh
+./build_linux.sh
+```
+
+خروجی‌ها داخل پوشه `dist` ساخته می‌شوند. هر باینری را روی همان سیستم‌عاملی بسازید که می‌خواهید اجرا کنید.
 
 ### مجوز
 
