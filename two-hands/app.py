@@ -42,6 +42,7 @@ class TwoHandMouse:
         self.mp_hands = mp.solutions.hands
         self.hands = self.mp_hands.Hands(
             max_num_hands=2,
+            model_complexity=1,
             min_detection_confidence=0.75,
             min_tracking_confidence=0.75,
         )
@@ -49,10 +50,16 @@ class TwoHandMouse:
         self.screen_x, self.screen_y, self.screen_w, self.screen_h = self._detect_screen()
         self.screen_ratio = self.screen_w / self.screen_h
 
-        self.smoothening = 6
-        self.prev_x, self.prev_y = 0, 0
-        self.history_x = deque(maxlen=2)
-        self.history_y = deque(maxlen=2)
+        self.prev_x, self.prev_y = 0.0, 0.0
+        self.history_x = deque(maxlen=6)
+        self.history_y = deque(maxlen=6)
+        self.cursor_initialized = False
+        self.move_deadzone = 1.8
+        self.edge_pad = 3
+        self.max_step = 70.0
+        self.fist_hold_frames = 0
+        self.open_hold_frames = 0
+        self.drag_start_grace = 0
 
         self.last_action_time = 0
         self.last_left_action_time = 0
@@ -66,8 +73,13 @@ class TwoHandMouse:
         self.feedback_until = 0
         self.panel_page = 0  # 0=guide, 1=right tests, 2=left tests
 
+        self.window_name = "Two Hand Mouse Camera"
+        self.panel_ratio = 0.40
+        self.min_panel_width = 300
+        self.max_panel_width = 480
         self.panel_width = 400
         self.cam_w, self.cam_h = 640, 480
+        self.ref_cam_w = 640
 
         self.cap = cv2.VideoCapture(0)
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.cam_w)
@@ -75,13 +87,200 @@ class TwoHandMouse:
         self.cap.set(cv2.CAP_PROP_FPS, 60)
         self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-        self.margin_x = 120
-        self.box_w = self.cam_w - (2 * self.margin_x)
-        self.box_h = int(self.box_w / self.screen_ratio)
-        self.margin_y = int((self.cam_h - self.box_h) / 2)
+        self._window_ready = False
+        self._apply_control_box()
 
         pyautogui.FAILSAFE = False
         pyautogui.PAUSE = 0
+
+    def clamp_screen(self, x, y):
+        pad = self.edge_pad
+        min_x = self.screen_x + pad
+        max_x = self.screen_x + self.screen_w - pad - 1
+        min_y = self.screen_y + pad
+        max_y = self.screen_y + self.screen_h - pad - 1
+        if max_x < min_x:
+            min_x = max_x = self.screen_x + self.screen_w // 2
+        if max_y < min_y:
+            min_y = max_y = self.screen_y + self.screen_h // 2
+        x = min_x if x < min_x else max_x if x > max_x else x
+        y = min_y if y < min_y else max_y if y > max_y else y
+        return float(x), float(y)
+
+    def limit_step(self, target_x, target_y):
+        dx = target_x - self.prev_x
+        dy = target_y - self.prev_y
+        dist = math.hypot(dx, dy)
+        limit = self.max_step
+        if self.dragging or self.drag_start_grace > 0:
+            limit = 45.0
+        if dist > limit and dist > 0:
+            scale = limit / dist
+            target_x = self.prev_x + dx * scale
+            target_y = self.prev_y + dy * scale
+        return target_x, target_y
+
+    def safe_move_to(self, x, y):
+        pyautogui.FAILSAFE = False
+        x, y = self.clamp_screen(x, y)
+        try:
+            pyautogui.moveTo(x, y)
+            return x, y
+        except Exception:
+            return self.prev_x, self.prev_y
+
+    def safe_mouse_down(self):
+        pyautogui.FAILSAFE = False
+        try:
+            self.safe_move_to(self.prev_x, self.prev_y)
+            pyautogui.mouseDown()
+            return True
+        except Exception:
+            return False
+
+    def safe_mouse_up(self):
+        pyautogui.FAILSAFE = False
+        try:
+            pyautogui.mouseUp()
+        except Exception:
+            pass
+
+    def begin_drag(self):
+        self.history_x.clear()
+        self.history_y.clear()
+        self.history_x.append(self.prev_x)
+        self.history_y.append(self.prev_y)
+        self.cursor_initialized = True
+        self.drag_start_grace = 8
+        if self.test_mode:
+            self.dragging = True
+            return True
+        if self.safe_mouse_down():
+            self.dragging = True
+            return True
+        self.dragging = False
+        return False
+
+    def end_drag(self):
+        was_dragging = self.dragging
+        self.dragging = False
+        self.fist_hold_frames = 0
+        self.open_hold_frames = 0
+        self.drag_start_grace = 0
+        if was_dragging and not self.test_mode:
+            self.safe_mouse_up()
+        return was_dragging
+
+    def _apply_control_box(self):
+        self.margin_x = max(36, int(self.cam_w * 0.14))
+        self.box_w = max(1, self.cam_w - (2 * self.margin_x))
+        self.box_h = max(1, int(self.box_w / self.screen_ratio))
+        if self.box_h > self.cam_h - 20:
+            self.box_h = self.cam_h - 20
+            self.box_w = max(1, int(self.box_h * self.screen_ratio))
+            self.margin_x = max(0, (self.cam_w - self.box_w) // 2)
+        self.margin_y = max(0, (self.cam_h - self.box_h) // 2)
+        self.panel_width = int(
+            min(self.max_panel_width, max(self.min_panel_width, self.cam_w * self.panel_ratio))
+        )
+
+    def sync_frame_size(self, img):
+        h, w = img.shape[:2]
+        if w == self.cam_w and h == self.cam_h:
+            return
+        self.cam_w, self.cam_h = w, h
+        self._apply_control_box()
+
+    def px(self, value):
+        return value * (self.cam_w / self.ref_cam_w)
+
+    def reset_cursor_tracking(self):
+        self.history_x.clear()
+        self.history_y.clear()
+        self.cursor_initialized = False
+
+    def stable_palm_point(self, hand_landmarks):
+        ids = (0, 5, 9, 13, 17)
+        xs = [hand_landmarks.landmark[i].x for i in ids]
+        ys = [hand_landmarks.landmark[i].y for i in ids]
+        return (sum(xs) / len(xs)) * self.cam_w, (sum(ys) / len(ys)) * self.cam_h
+
+    def map_to_screen(self, cam_x, cam_y):
+        nx = (cam_x - self.margin_x) / max(1.0, float(self.box_w))
+        ny = (cam_y - self.margin_y) / max(1.0, float(self.box_h))
+        nx = 0.0 if nx < 0.0 else 1.0 if nx > 1.0 else nx
+        ny = 0.0 if ny < 0.0 else 1.0 if ny > 1.0 else ny
+        screen_x = self.screen_x + nx * (self.screen_w - 1)
+        screen_y = self.screen_y + ny * (self.screen_h - 1)
+        return screen_x, screen_y
+
+    def smooth_cursor(self, mapped_x, mapped_y):
+        self.history_x.append(mapped_x)
+        self.history_y.append(mapped_y)
+
+        weights = list(range(1, len(self.history_x) + 1))
+        wsum = float(sum(weights))
+        avg_x = sum(v * w for v, w in zip(self.history_x, weights)) / wsum
+        avg_y = sum(v * w for v, w in zip(self.history_y, weights)) / wsum
+
+        if not self.cursor_initialized:
+            self.prev_x, self.prev_y = avg_x, avg_y
+            self.cursor_initialized = True
+            return avg_x, avg_y, 0.0
+
+        raw_dist = math.hypot(avg_x - self.prev_x, avg_y - self.prev_y)
+        if raw_dist < 3.5:
+            alpha = 0.14
+        elif raw_dist < 12:
+            alpha = 0.30
+        elif raw_dist < 40:
+            alpha = 0.52
+        else:
+            alpha = 0.78
+
+        target_x = self.prev_x + (avg_x - self.prev_x) * alpha
+        target_y = self.prev_y + (avg_y - self.prev_y) * alpha
+        move_distance = math.hypot(target_x - self.prev_x, target_y - self.prev_y)
+        return target_x, target_y, move_distance
+
+    def setup_window(self, content_w, content_h):
+        cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
+        target_w = int(min(self.screen_w * 0.72, max(content_w, 960)))
+        scale = target_w / content_w
+        target_h = int(content_h * scale)
+        max_h = int(self.screen_h * 0.82)
+        if target_h > max_h:
+            scale = max_h / content_h
+            target_w = int(content_w * scale)
+            target_h = max_h
+        cv2.resizeWindow(self.window_name, max(700, target_w), max(420, target_h))
+        self._window_ready = True
+
+    def fit_to_window(self, frame):
+        fh, fw = frame.shape[:2]
+        win_w, win_h = fw, fh
+        try:
+            _, _, rw, rh = cv2.getWindowImageRect(self.window_name)
+            if rw > 1 and rh > 1:
+                win_w, win_h = rw, rh
+        except Exception:
+            pass
+
+        scale = min(win_w / fw, win_h / fh)
+        new_w = max(1, int(fw * scale))
+        new_h = max(1, int(fh * scale))
+        resized = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        canvas = np.zeros((win_h, win_w, 3), dtype=np.uint8)
+        canvas[:] = (18, 20, 24)
+        x0 = (win_w - new_w) // 2
+        y0 = (win_h - new_h) // 2
+        canvas[y0 : y0 + new_h, x0 : x0 + new_w] = resized
+        return canvas
+
+    def show_frame(self, display):
+        if not self._window_ready:
+            self.setup_window(display.shape[1], display.shape[0])
+        cv2.imshow(self.window_name, self.fit_to_window(display))
 
     def _detect_screen(self):
         if platform.system() == "Windows":
@@ -146,7 +345,7 @@ class TwoHandMouse:
         mx, my = self.get_coords(hand_landmarks, 12)
         rx, ry = self.get_coords(hand_landmarks, 16)
         tx, ty = self.get_coords(hand_landmarks, 4)
-        palm_cx, palm_cy = self.get_coords(hand_landmarks, 9)
+        palm_cx, palm_cy = self.stable_palm_point(hand_landmarks)
 
         index_f, middle_f, ring_f, pinky_f = self.finger_states(hand_landmarks)
         folded_count = sum([index_f, middle_f, ring_f, pinky_f])
@@ -154,16 +353,8 @@ class TwoHandMouse:
         is_fist = folded_count >= 3
         is_closing = (0 < folded_count < 3) and not is_scroll
 
-        mapped_x = int((palm_cx - self.margin_x) / self.box_w * self.screen_w) + self.screen_x
-        mapped_y = int((palm_cy - self.margin_y) / self.box_h * self.screen_h) + self.screen_y
-
-        self.history_x.append(mapped_x)
-        self.history_y.append(mapped_y)
-        avg_x = sum(self.history_x) / len(self.history_x)
-        avg_y = sum(self.history_y) / len(self.history_y)
-        target_x = self.prev_x + (avg_x - self.prev_x) / self.smoothening
-        target_y = self.prev_y + (avg_y - self.prev_y) / self.smoothening
-        move_distance = math.hypot(target_x - self.prev_x, target_y - self.prev_y)
+        mapped_x, mapped_y = self.map_to_screen(palm_cx, palm_cy)
+        target_x, target_y, move_distance = self.smooth_cursor(mapped_x, mapped_y)
 
         dist_single = math.hypot(tx - ix, ty - iy)
         dist_double = math.hypot(tx - mx, ty - my)
@@ -180,60 +371,91 @@ class TwoHandMouse:
             if not self.test_mode and self.last_scroll_y != 0:
                 scroll_delta = self.last_scroll_y - mapped_y
                 if abs(scroll_delta) > 2.0:
-                    pyautogui.scroll(int(scroll_delta * 5))
+                    try:
+                        pyautogui.FAILSAFE = False
+                        pyautogui.scroll(int(scroll_delta * 5))
+                    except Exception:
+                        pass
             self.last_scroll_y = mapped_y
         else:
             self.last_scroll_y = 0
 
-        if is_fist and not self.dragging:
-            self.dragging = True
-            status = "Dragging"
-            self.mark_test("r_drag", "Drag start")
-            if not self.test_mode:
-                pyautogui.mouseDown()
-        elif self.dragging and folded_count == 0:
-            self.dragging = False
-            self.last_action_time = time.time()
-            status = "Drag ended"
-            if not self.test_mode:
-                pyautogui.mouseUp()
+        if is_fist:
+            self.open_hold_frames = 0
+            if not self.dragging:
+                self.fist_hold_frames += 1
+                if self.fist_hold_frames >= 3:
+                    if self.begin_drag():
+                        status = "Dragging"
+                        self.mark_test("r_drag", "Drag start")
+                else:
+                    freeze_movement = True
+                    status = "Drag arming"
+            else:
+                status = "Dragging"
+        else:
+            self.fist_hold_frames = 0
+            if self.dragging:
+                if folded_count == 0:
+                    self.open_hold_frames += 1
+                    if self.open_hold_frames >= 2:
+                        self.end_drag()
+                        self.last_action_time = time.time()
+                        status = "Drag ended"
+                else:
+                    self.open_hold_frames = 0
 
         if not self.dragging and not is_scroll:
-            if is_closing:
+            if is_closing or self.fist_hold_frames > 0:
                 freeze_movement = True
-            elif dist_single < 50 or dist_double < 50 or dist_right < 65:
+            elif dist_single < self.px(50) or dist_double < self.px(50) or dist_right < self.px(65):
                 freeze_movement = True
 
-        if not freeze_movement and move_distance > 5.0:
+        if self.drag_start_grace > 0:
+            self.drag_start_grace -= 1
+            freeze_movement = True
+
+        target_x, target_y = self.limit_step(target_x, target_y)
+        move_distance = math.hypot(target_x - self.prev_x, target_y - self.prev_y)
+
+        if not freeze_movement and move_distance > self.move_deadzone:
             self.mark_test("r_move", "Move cursor")
-            final_x = max(self.screen_x, min(self.screen_x + self.screen_w, target_x))
-            final_y = max(self.screen_y, min(self.screen_y + self.screen_h, target_y))
             if not self.test_mode and self.mouse_enabled:
-                pyautogui.moveTo(final_x, final_y)
+                final_x, final_y = self.safe_move_to(target_x, target_y)
+            else:
+                final_x, final_y = self.clamp_screen(target_x, target_y)
             self.prev_x, self.prev_y = final_x, final_y
-            status = "Moving"
+            status = "Dragging" if self.dragging else "Moving"
+        elif not freeze_movement:
+            self.prev_x = self.prev_x + (target_x - self.prev_x) * 0.08
+            self.prev_y = self.prev_y + (target_y - self.prev_y) * 0.08
+            status = "Dragging" if self.dragging else "Right: tracking"
 
         if not self.dragging and not is_fist and not is_scroll:
             curr_time = time.time()
             if curr_time - self.last_action_time > 0.4:
-                if dist_single < 30:
-                    status = "Left click"
-                    self.mark_test("r_click", "Left click")
-                    self.last_action_time = curr_time
-                    if not self.test_mode:
-                        pyautogui.click()
-                elif dist_double < 30:
-                    status = "Double click"
-                    self.mark_test("r_double", "Double click")
-                    self.last_action_time = curr_time
-                    if not self.test_mode:
-                        pyautogui.doubleClick()
-                elif dist_right < 45:
-                    status = "Right click"
-                    self.mark_test("r_right", "Right click")
-                    self.last_action_time = curr_time
-                    if not self.test_mode:
-                        pyautogui.rightClick()
+                try:
+                    pyautogui.FAILSAFE = False
+                    if dist_single < self.px(30):
+                        status = "Left click"
+                        self.mark_test("r_click", "Left click")
+                        self.last_action_time = curr_time
+                        if not self.test_mode:
+                            pyautogui.click()
+                    elif dist_double < self.px(30):
+                        status = "Double click"
+                        self.mark_test("r_double", "Double click")
+                        self.last_action_time = curr_time
+                        if not self.test_mode:
+                            pyautogui.doubleClick()
+                    elif dist_right < self.px(45):
+                        status = "Right click"
+                        self.mark_test("r_right", "Right click")
+                        self.last_action_time = curr_time
+                        if not self.test_mode:
+                            pyautogui.rightClick()
+                except Exception:
+                    pass
 
         if self.dragging:
             status = "Dragging"
@@ -263,10 +485,10 @@ class TwoHandMouse:
         is_victory = (not index_f) and (not middle_f) and ring_f and pinky_f
         is_alt_tab = (not index_f) and middle_f and ring_f and (not pinky_f)
         is_fist = folded_count >= 4
-        is_shot = dist_shot < 40
-        is_paste = dist_paste < 35 and not is_fist and not is_shot
-        is_cut = dist_cut < 35 and not is_fist and not is_paste and not is_shot
-        is_lock = dist_lock < 40 and not is_paste and not is_cut and not is_shot
+        is_shot = dist_shot < self.px(40)
+        is_paste = dist_paste < self.px(35) and not is_fist and not is_shot
+        is_cut = dist_cut < self.px(35) and not is_fist and not is_paste and not is_shot
+        is_lock = dist_lock < self.px(40) and not is_paste and not is_cut and not is_shot
 
         if is_zoom:
             status = "Zoom mode"
@@ -349,7 +571,8 @@ class TwoHandMouse:
         return y
 
     def draw_panel(self, right_status, left_status, hands_count):
-        panel = Image.new("RGB", (self.panel_width, self.cam_h), (22, 26, 32))
+        panel_h = max(self.cam_h, 420)
+        panel = Image.new("RGB", (self.panel_width, panel_h), (22, 26, 32))
         draw = ImageDraw.Draw(panel)
         title = self.get_font(18)
         body = self.get_font(13)
@@ -361,8 +584,10 @@ class TwoHandMouse:
         mouse_color = (82, 196, 26) if self.mouse_enabled else (255, 77, 79)
 
         draw.text((16, 10), "TWO HAND MOUSE", font=title, fill=(255, 255, 255))
-        draw.rounded_rectangle((300, 12, 384, 36), radius=8, fill=(40, 46, 56))
-        draw.text((318, 15), mode, font=body, fill=mode_color)
+        badge_x1 = self.panel_width - 100
+        badge_x2 = self.panel_width - 16
+        draw.rounded_rectangle((badge_x1, 12, badge_x2, 36), radius=8, fill=(40, 46, 56))
+        draw.text((badge_x1 + 18, 15), mode, font=body, fill=mode_color)
 
         draw.text((16, 40), f"Hands: {hands_count}/2", font=body, fill=(180, 190, 205))
         draw.text((130, 40), f"Mouse: {mouse_state}", font=body, fill=mouse_color)
@@ -385,11 +610,11 @@ class TwoHandMouse:
             if self.panel_page % 2 == 0:
                 draw.text((16, 150), "RIGHT HAND TESTS", font=body, fill=(100, 180, 255))
                 self.draw_checklist(draw, RIGHT_TESTS, 174, small)
-                draw.text((16, self.cam_h - 52), "N next page | R reset", font=small, fill=(150, 160, 170))
+                draw.text((16, panel_h - 52), "N next page | R reset", font=small, fill=(150, 160, 170))
             else:
                 draw.text((16, 150), "LEFT HAND TESTS", font=body, fill=(255, 180, 100))
                 self.draw_checklist(draw, LEFT_TESTS, 174, small)
-                draw.text((16, self.cam_h - 52), "N next page | R reset", font=small, fill=(150, 160, 170))
+                draw.text((16, panel_h - 52), "N next page | R reset", font=small, fill=(150, 160, 170))
         else:
             if self.panel_page % 2 == 0:
                 draw.text((16, 110), "RIGHT HAND", font=body, fill=(100, 180, 255))
@@ -406,7 +631,7 @@ class TwoHandMouse:
                     draw.text((16, y), en, font=small, fill=(220, 225, 230))
                     draw.text((16, y + 14), self.persian_text(fa), font=small, fill=(130, 140, 155))
                     y += 32
-                draw.text((16, self.cam_h - 52), "N next: left hand guide", font=small, fill=(150, 160, 170))
+                draw.text((16, panel_h - 52), "N next: left hand guide", font=small, fill=(150, 160, 170))
             else:
                 draw.text((16, 110), "LEFT HAND", font=body, fill=(255, 180, 100))
                 guide_l = [
@@ -425,26 +650,31 @@ class TwoHandMouse:
                     draw.text((16, y), en, font=small, fill=(220, 225, 230))
                     draw.text((16, y + 14), self.persian_text(fa), font=small, fill=(130, 140, 155))
                     y += 30
-                draw.text((16, self.cam_h - 52), "N next: right hand guide", font=small, fill=(150, 160, 170))
+                draw.text((16, panel_h - 52), "N next: right hand guide", font=small, fill=(150, 160, 170))
 
-        draw.text((16, self.cam_h - 28), "T test | Q/ESC exit", font=small, fill=(255, 255, 255))
-        return cv2.cvtColor(np.array(panel), cv2.COLOR_RGB2BGR)
+        draw.text((16, panel_h - 28), "T test | Q/ESC exit", font=small, fill=(255, 255, 255))
+        panel_bgr = cv2.cvtColor(np.array(panel), cv2.COLOR_RGB2BGR)
+        if panel_bgr.shape[0] != self.cam_h:
+            panel_bgr = cv2.resize(panel_bgr, (self.panel_width, self.cam_h), interpolation=cv2.INTER_AREA)
+        return panel_bgr
 
     def draw_feedback(self, img):
         if time.time() > self.feedback_until or not self.feedback_text:
             return img
         overlay = img.copy()
-        cv2.rectangle(overlay, (20, 20), (self.cam_w - 20, 90), (0, 0, 0), -1)
+        top = max(50, int(self.cam_h * 0.14))
+        cv2.rectangle(overlay, (16, 16), (self.cam_w - 16, top), (0, 0, 0), -1)
         img = cv2.addWeighted(overlay, 0.55, img, 0.45, 0)
         prefix = "TEST: " if self.test_mode else ""
+        scale = max(0.55, min(1.0, self.cam_w / 900))
         cv2.putText(
             img,
             f"{prefix}{self.feedback_text}",
-            (36, 65),
+            (28, 16 + int(top * 0.62)),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.8,
+            scale,
             (0, 255, 180),
-            2,
+            max(1, int(scale * 2)),
         )
         return img
 
@@ -457,71 +687,85 @@ class TwoHandMouse:
     def run(self):
         try:
             while self.cap.isOpened():
-                success, img = self.cap.read()
-                if not success:
-                    continue
+                try:
+                    success, img = self.cap.read()
+                    if not success:
+                        continue
 
-                img = cv2.flip(img, 1)
-                img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-                results = self.hands.process(img_rgb)
+                    img = cv2.flip(img, 1)
+                    self.sync_frame_size(img)
+                    img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                    results = self.hands.process(img_rgb)
 
-                right_status = "Waiting for right hand"
-                left_status = "Waiting for left hand"
-                hands_count = 0
+                    right_status = "Waiting for right hand"
+                    left_status = "Waiting for left hand"
+                    hands_count = 0
 
-                if results.multi_hand_landmarks and results.multi_handedness:
-                    hands_count = len(results.multi_hand_landmarks)
-                    for hand_landmarks, handedness in zip(
-                        results.multi_hand_landmarks, results.multi_handedness
-                    ):
-                        label = handedness.classification[0].label
-                        mirrored = "Right" if label == "Left" else "Left"
+                    saw_right = False
+                    if results.multi_hand_landmarks and results.multi_handedness:
+                        hands_count = len(results.multi_hand_landmarks)
+                        for hand_landmarks, handedness in zip(
+                            results.multi_hand_landmarks, results.multi_handedness
+                        ):
+                            label = handedness.classification[0].label
+                            mirrored = "Right" if label == "Left" else "Left"
 
-                        mp.solutions.drawing_utils.draw_landmarks(
-                            img,
-                            hand_landmarks,
-                            self.mp_hands.HAND_CONNECTIONS,
-                        )
+                            mp.solutions.drawing_utils.draw_landmarks(
+                                img,
+                                hand_landmarks,
+                                self.mp_hands.HAND_CONNECTIONS,
+                            )
 
-                        if mirrored == "Right":
-                            self.label_hand(img, hand_landmarks, "RIGHT", (100, 200, 255))
-                            right_status = self.handle_right_hand(hand_landmarks)
-                        else:
-                            self.label_hand(img, hand_landmarks, "LEFT", (100, 180, 255))
-                            left_status = self.handle_left_hand(hand_landmarks)
+                            if mirrored == "Right":
+                                saw_right = True
+                                self.label_hand(img, hand_landmarks, "RIGHT", (100, 200, 255))
+                                right_status = self.handle_right_hand(hand_landmarks)
+                            else:
+                                self.label_hand(img, hand_landmarks, "LEFT", (100, 180, 255))
+                                left_status = self.handle_left_hand(hand_landmarks)
 
-                cv2.rectangle(
-                    img,
-                    (self.margin_x, self.margin_y),
-                    (self.margin_x + self.box_w, self.margin_y + self.box_h),
-                    (70, 70, 70),
-                    1,
-                )
-                img = self.draw_feedback(img)
-                panel = self.draw_panel(right_status, left_status, hands_count)
-                display = cv2.hconcat([img, panel])
-                cv2.imshow("Two Hand Mouse Camera", display)
+                    if not saw_right:
+                        if self.dragging:
+                            self.end_drag()
+                        self.reset_cursor_tracking()
 
-                key = cv2.waitKey(1) & 0xFF
-                if key in (27, ord("q"), ord("Q")):
-                    break
-                if key in (ord("t"), ord("T")):
-                    self.test_mode = not self.test_mode
+                    cv2.rectangle(
+                        img,
+                        (self.margin_x, self.margin_y),
+                        (self.margin_x + self.box_w, self.margin_y + self.box_h),
+                        (70, 70, 70),
+                        1,
+                    )
+                    img = self.draw_feedback(img)
+                    panel = self.draw_panel(right_status, left_status, hands_count)
+                    display = cv2.hconcat([img, panel])
+                    self.show_frame(display)
+
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (27, ord("q"), ord("Q")):
+                        break
+                    if key in (ord("t"), ord("T")):
+                        self.test_mode = not self.test_mode
+                        if self.dragging:
+                            self.end_drag()
+                        self.feedback_text = "TEST MODE ON" if self.test_mode else "LIVE MODE ON"
+                        self.feedback_until = time.time() + 1.2
+                    if key in (ord("n"), ord("N")):
+                        self.panel_page += 1
+                    if key in (ord("r"), ord("R")) and self.test_mode:
+                        self.reset_tests()
+                except KeyboardInterrupt:
+                    raise
+                except Exception:
                     if self.dragging:
-                        pyautogui.mouseUp()
-                        self.dragging = False
-                    self.feedback_text = "TEST MODE ON" if self.test_mode else "LIVE MODE ON"
-                    self.feedback_until = time.time() + 1.2
-                if key in (ord("n"), ord("N")):
-                    self.panel_page += 1
-                if key in (ord("r"), ord("R")) and self.test_mode:
-                    self.reset_tests()
+                        self.end_drag()
+                    continue
 
         except KeyboardInterrupt:
             pass
         finally:
             if self.dragging:
-                pyautogui.mouseUp()
+                self.end_drag()
             self.cap.release()
             cv2.destroyAllWindows()
             print("\n[-] Two-hand mode shutting down. Goodbye!")
