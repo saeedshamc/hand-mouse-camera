@@ -1,0 +1,7 @@
+opencv-python
+mediapipe==0.10.21
+pyautogui
+Pillow
+arabic-reshaper
+python-bidi
+numpy
